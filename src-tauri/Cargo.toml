@@ -1,0 +1,22 @@
+[package]
+name = "file-library"
+description = "A local-first library for every kind of file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "file_library_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+flib-core = { path = "../crates/core" }
+tauri = { version = "2", features = ["macos-private-api"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tauri-plugin-dialog = "2"

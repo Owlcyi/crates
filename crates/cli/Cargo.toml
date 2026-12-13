@@ -1,0 +1,13 @@
+[package]
+name = "flib-cli"
+description = "Developer CLI for benchmarking and debugging flib-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "flib"
+path = "src/main.rs"
+
+[dependencies]
+flib-core = { path = "../core" }
