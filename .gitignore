@@ -13,8 +13,10 @@
 DerivedData/
 xcuserdata/
 *.xcuserstate
+# Scratch data directory passed to Debug builds by the shared scheme
+.dev-data/
 
-# Legacy Tauri app (legacy/tauri)
+# Rust and web build output (legacy/tauri, Tools/legacy-check)
 node_modules/
 dist/
 target/

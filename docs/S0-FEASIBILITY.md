@@ -1,7 +1,7 @@
 # S0: Native feasibility results
 
 Status: **complete, all gates passed** · Date: 2026-12-14
-Spike code and raw logs: git tag `s0-spikes` (branch `archive/s0-spikes`, not merged)
+Spike code and raw logs: local git tag `s0-spikes` (branch `archive/s0-spikes`, not merged, not published)
 
 ## Environment
 
@@ -10,7 +10,7 @@ Spike code and raw logs: git tag `s0-spikes` (branch `archive/s0-spikes`, not me
 | Machine | Apple M5, 16 GB, macOS 27.2.1, built-in **60 Hz** Liquid Retina display |
 | Swift | 6.4.2 (Command Line Tools), GRDB 7.12.1, system SQLite 3.54.0 |
 | Reference | Tauri app at `5a82cf6` (M2) and the Rust `flib` CLI (rusqlite, bundled SQLite 3.46.0) |
-| Data | Copies only. Tests used a generated 100,100-file tree, `~/Documents/Study` (25.7k–29.3k files), a 396-file media set and a copy of the real library (25,622 files) |
+| Data | Copies only. Tests used a generated 100,100-file tree, a real documents folder, read only (25.7k–29.3k files), a 396-file media set and a copy of the real library (25,622 files) |
 
 All numbers are measured medians unless a range is given. Ranges are min–max across runs.
 

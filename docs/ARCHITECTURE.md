@@ -1,14 +1,17 @@
 # Crates: Architecture
 
-Status: v0.3 (2026-12-14) · **Migrating from Tauri to a native Swift app** · S0 complete, S1 next
-Stack: Swift 6 · SwiftUI + AppKit · GRDB on SQLite (FTS5) · QuickLookThumbnailing · Swift Concurrency · FSEvents
+Status: v0.5 (2026-12-14) · **Native macOS app** · S0 and S1 complete, S2 complete (in review)
+Stack: Swift 6 · SwiftUI + AppKit · Swift Concurrency · GRDB on SQLite (FTS5). Planned: QuickLookThumbnailing, FSEvents.
 
 This is the single architecture reference for Crates. Related documents:
 - [S0-FEASIBILITY.md](S0-FEASIBILITY.md): measured results of the native feasibility spikes
+- [RECOVERY.md](RECOVERY.md): where backups are kept and how to restore a library from one
 - [../legacy/tauri/HOW-IT-WORKS.md](../legacy/tauri/HOW-IT-WORKS.md): user and developer guide for the legacy Tauri app (M0–M2)
 
-Crates was first built as a Tauri 2 + React + Rust app (milestones M0–M2, kept in `legacy/tauri/` as the reference).
-On 2026-12-14 we decided to rebuild it as a native macOS app. Part 1 (research) and the database schema carry over unchanged.
+Crates is a native macOS application designed from scratch. An earlier Tauri 2 + React + Rust app (milestones M0–M2) is kept
+in `legacy/tauri/` as a **reference and a source of data-compatibility requirements**, not as a blueprint: Crates reads and
+writes the same database format, but its architecture is its own (see [Direction](#direction-2026-12-14)). Part 1 (research)
+and the database schema carry over unchanged.
 
 ---
 
@@ -18,7 +21,7 @@ Source studied: `TagStudioDev/TagStudio` @ `9b155ca` (Dec 2026). Python + PySide
 
 **Licensing note:** the repo is GPL-3.0 overall, but files carry per-file SPDX headers and some core modules
 (sync, scanners, ignore, tag cache, file renderer) are marked MIT. We still copy **no code from either**.
-Everything below is a description of behaviour, and our design is written from scratch (first in Rust/TS, now in Swift).
+Everything below is a description of behaviour; Crates is designed and written from scratch in Swift.
 
 ### 1.1 Library model and storage
 - A library is **one folder**. TagStudio creates `<folder>/.TagStudio/` holding `ts_library.sqlite`,
@@ -99,13 +102,15 @@ which can search again or remove entries. It never touches files on disk.
 
 ---
 
----
-
 ## Part 2: Architecture
 
+Part 2 is the target design. What exists today is the storage layer, the library registry, backups, volumes and the scanner
+(S1–S2): sections 2.2–2.6 and 2.10 mark what is implemented, and the [S2 notes](#s2-notes-2026-12-14) describe it in detail.
+Everything not marked as implemented is planned, with the milestone that delivers it.
+
 ### 2.1 Guiding principles
-1. **Originals are sacred.** The core opens user files read-only. Only the `FileOps` module can mutate the filesystem.
-   Every mutation is an explicit, user-confirmed operation (rename, move, trash), logged and undoable.
+1. **Originals are sacred.** The core opens user files read-only. Only the planned `FileOps` module (S9) will be able to
+   change the file system: every change an explicit, user-confirmed operation (rename, move, trash), logged and undoable.
    Deletion always goes to the Trash.
 2. **Local-first, single file of truth.** One SQLite DB per library, WAL mode. No network.
 3. **CratesCore owns the data; the app owns pixels.** Indexing, querying, thumbnailing and file operations live in the
@@ -114,35 +119,53 @@ which can search again or remove entries. It never touches files on disk.
 5. **One schema, two apps (until S4).** The Swift app and the legacy Tauri app read and write the same `library.db` format.
 
 ### 2.2 Project layout
+What exists now (S2):
 ```
 Crates/
-├─ Crates.xcodeproj               Xcode project (app target + test targets)
-├─ App/                           App target: SwiftUI scenes, AppKit-backed views (grid, table, outline, token field)
+├─ Crates.xcodeproj               Xcode project: the Crates app target and a shared scheme (no test targets yet)
+├─ App/                           App target (SwiftUI)
+│  ├─ CratesApp.swift               scenes: the library list window and one window per library
+│  ├─ LibraryListModel.swift        list state; opens libraries off the main actor
+│  ├─ LibraryListView.swift         library list, unreadable registry entries, create and rename
+│  ├─ LibraryModel.swift            one library's folders, scans and progress
+│  └─ LibraryView.swift             folders, Add Folder, Scan, live progress, totals by kind
 ├─ Packages/CratesCore/           Swift package, no UI imports
 │  ├─ Sources/CratesCore/
-│  │  ├─ Storage/                 DatabasePool setup, migrations (Migrations/*.sql), AppStore registry
-│  │  ├─ Model/                   File, Root, Volume, Tag, FieldDef, Collection, Kinds
-│  │  ├─ Volumes/                 volume identity, bookmarks, VolumeMonitor
-│  │  ├─ Indexing/                Walker (getattrlistbulk), Reconciler, RelinkPlanner, ScanCoordinator, FSEventWatcher
-│  │  ├─ Query/                   AST, parser, SQL compiler, result sets
-│  │  ├─ Tags/                    TagGraph, closure maintenance
-│  │  ├─ Thumbnails/              ThumbnailService, disk + memory cache, eviction
-│  │  └─ FileOps/                 confirmed operations, trash/rename/move, op log
-│  ├─ Sources/crates-bench/       benchmark CLI (replaces the Rust `flib` CLI)
-│  └─ Tests/CratesCoreTests/      unit tests, legacy-parity tests, fixtures
-├─ Tests/                         app-level tests (UI, integration) only; package tests stay in the package
-├─ Resources/                     AppIcon.svg (master icon), asset catalog, Info.plist, entitlements
-├─ docs/                          this file, S0-FEASIBILITY.md
+│  │  ├─ Library.swift              an open library: roots, adding folders, statistics, its indexer
+│  │  ├─ CratesError.swift, Logging.swift
+│  │  ├─ Storage/                   DatabaseFactory, Migrator + Migrations/*.sql, LibraryRegistry, DatabaseBackup
+│  │  ├─ Model/                     LibrarySummary (+ LibraryListing), LibraryRoot (+ LibraryStatistics), ScanProgress
+│  │  ├─ Volumes/                   VolumeLocator: volume identity, mount lookup, bookmarks
+│  │  └─ Indexing/                  DirectoryWalker, IndexingRules, FileClassifier, ChangeDetector, IndexWriter, LibraryIndexer
+│  └─ Tests/CratesCoreTests/      unit, scanner, backup, legacy-compatibility and opt-in benchmark tests; Fixtures/tauri-v2
+├─ Resources/                     AppIcon.svg (master icon)
+├─ Tools/legacy-check/            Rust tool: builds legacy fixtures, reads Swift-written data back, compares scanners
+├─ docs/                          ARCHITECTURE.md (this file), RECOVERY.md, S0-FEASIBILITY.md
 └─ legacy/tauri/                  Tauri reference app, retired after S4
 ```
-Folders appear when their first file does; empty placeholders are not committed.
-SwiftPM requires a package's tests to live inside the package, which is why package tests and app tests are in different folders.
+Planned additions, created with their milestone (empty placeholder folders are not committed):
+`CratesCore/Query/` (S6: AST, parser, SQL compiler, result sets), `CratesCore/Tags/` (S5: `TagGraph`, closure maintenance),
+`CratesCore/Thumbnails/` (S4: `ThumbnailService`, caches), `CratesCore/FileOps/` (S9: confirmed operations, op log),
+`Volumes/VolumeMonitor` and `Indexing/FSEventWatcher` (S9), app-level tests in a root `Tests/` folder, and an asset catalog
+and entitlements in `Resources/`. SwiftPM requires a package's tests to live inside the package, which is why package tests
+and future app tests are in different folders.
 
-Concurrency: GRDB `DatabasePool` (WAL; concurrent readers, one serialised writer). Actors: `ScanCoordinator` (one per library),
-`ThumbnailService`, `VolumeMonitor`, `FSEventWatcher`, `TagGraph`. View models are `@MainActor @Observable`.
-UI updates come from GRDB `ValueObservation` and `AsyncStream`s. Swift 6 language mode.
+Concurrency, as implemented:
+- **Database:** GRDB `DatabaseQueue` for `app.db`, `DatabasePool` for each `library.db` (WAL: concurrent readers, one
+  serialised writer). Writes are batched transactions.
+- **Scanning:** `LibraryIndexer` is an actor holding only the set of roots being scanned, so a second scan of the same root is
+  refused while different roots scan in parallel. The work runs in `ScanPipeline.run`, a `@concurrent` function off every
+  actor; `DirectoryWalker` reads up to 4 directories at once in a `TaskGroup` and streams them as an `AsyncThrowingStream`.
+  Cancelling the caller's task cancels the walk and the writer.
+- **App:** view models (`LibraryListModel`, `LibraryModel`) are `@MainActor @Observable`. Blocking registry calls run in a
+  `@concurrent` helper; scan progress reaches the main actor through an `AsyncStream`.
+- Swift 6 language mode throughout.
 
-Platform: macOS 15 or later. Developer ID distribution, not sandboxed, but sandbox-ready: every root stores a security-scoped bookmark.
+Planned (S4–S9): `ThumbnailService`, `VolumeMonitor`, `FSEventWatcher` and `TagGraph` actors, and live UI updates through
+GRDB `ValueObservation`.
+
+Platform: macOS 15 or later. Developer ID distribution, not sandboxed. Every root stores a bookmark (S2); a sandboxed build
+would make it security-scoped.
 Development needs Xcode; the Command Line Tools lack the SwiftUI macro plugins (S0).
 
 ### 2.3 Where data lives
@@ -151,18 +174,21 @@ Development needs Xcode; the Command Line Tools lack the SwiftUI macro plugins (
   app.db                         # list of libraries, prefs
   libraries/<library-uuid>/
     library.db                   # all metadata (+ FTS5 tables)
-    thumbs/ab/cd/<key>.jpg|png   # sharded thumbnail cache
-    backups/library-YYYYMMDD.db  # rolling auto-backups via SQLite online backup API
+    thumbs/ab/cd/<key>.jpg|png   # thumbnail cache (written by the legacy app; Crates from S4)
+    backups/library-YYYYMMDD-HHMMSSZ.db   # verified copies, made before Crates writes (see S2 notes)
+  backups/app-YYYYMMDD-HHMMSSZ.db         # the same for app.db
 ```
-The bundle identifier stays `dev.filelibrary.desktop` so the Swift app finds libraries created by the Tauri app. A library has
+The data folder stays `dev.filelibrary.desktop/` so the Swift app finds libraries created by the Tauri app; the bundle identifier
+is `dev.filelibrary.crates` (S2), and the folder is named explicitly in code rather than derived from it. A library has
 **N roots** (folders, possibly on different volumes). Optional later: "portable library" mode that stores `library.db` on the drive itself.
 
 ### 2.4 Schema
-Defined today by the append-only migrations in `legacy/tauri/crates/core/src/db/schema.rs` (`user_version` = number applied).
-In S1 they are copied verbatim into `CratesCore/Storage/Migrations/NNNN.sql`. A parity test keeps the two identical until the
-Tauri app retires. S0 verified that GRDB opens Tauri databases unchanged and that Rust reads GRDB-written ones.
-GRDB's own `DatabaseMigrator` is **not** used, because it keeps a separate bookkeeping table; the `user_version` runner is.
-The SQL below is the design summary; `schema.rs` (later the `.sql` files) is authoritative.
+The schema is the append-only migration files in `CratesCore/Storage/Migrations/` (`app-NNNN.sql`, `library-NNNN.sql`;
+`user_version` = number applied). They are byte-for-byte the legacy app's migrations, and a parity test keeps them identical
+until the legacy app retires (S4); after that they evolve with Crates. S0 and S1 verified that Crates opens legacy databases
+unchanged and that the legacy core reads Crates-written ones. GRDB's own `DatabaseMigrator` is **not** used, because it keeps a
+separate bookkeeping table; the `user_version` runner is.
+The SQL below is an abridged design summary (some columns, defaults and index names differ); the `.sql` files are authoritative.
 
 ```sql
 -- Volumes & roots ---------------------------------------------------------
@@ -172,14 +198,14 @@ CREATE TABLE volumes (
 CREATE TABLE roots (
   id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id),
   rel_path TEXT NOT NULL,          -- path relative to volume mount point
-  bookmark BLOB,                   -- security-scoped bookmark (sandbox-ready)
+  bookmark BLOB,                   -- folder bookmark (security-scoped once sandboxed)
   ignore_rules TEXT, status TEXT NOT NULL DEFAULT 'online'); -- online|offline|missing
 
 -- Files ---------------------------------------------------------------------
 CREATE TABLE files (
   id INTEGER PRIMARY KEY,
   root_id INTEGER NOT NULL REFERENCES roots(id),
-  rel_path TEXT NOT NULL,          -- NFC-normalised, relative to root
+  rel_path TEXT NOT NULL,          -- relative to root, bytes exactly as the file system returns them
   name TEXT NOT NULL, ext TEXT, kind TEXT,      -- kind = media group: image|video|pdf|…
   uti TEXT,                        -- macOS Uniform Type Identifier
   size INTEGER, mtime INTEGER, btime INTEGER,
@@ -243,53 +269,70 @@ Design notes:
   reject edges that would create a cycle (`child` already an ancestor of `parent`). "Files with tag X or its descendants"
   becomes a single indexed join: `file_tags JOIN tag_closure ON descendant_id = tag_id WHERE ancestor_id = ?`.
 - Typed `field_values` columns keep range queries (`rating >= 4`, `date in 2024`) indexable, which a JSON blob would not.
-- Contentless FTS5 tables are keyed by `files.id` (rowid) and kept in sync by the GRDB writer.
+- Contentless FTS5 tables are keyed by `files.id` (rowid); `fts_names` is kept in sync by `IndexWriter` (S2).
   The **trigram** tokenizer gives fast substring search on names and paths, which TagStudio does with table scans.
 
 ### 2.5 Indexing pipeline
+Implemented in S2 (details and measurements in the [S2 notes](#s2-notes-2026-12-14)):
 ```
- walk (getattrlistbulk, 4 threads) ─► identity ─► reconcile ─► GRDB writer (batched transactions)
-                                                      │
-                                   enqueue: metadata ▸ quick_hash ▸ thumbs ▸ FTS text
+VolumeLocator ─► DirectoryWalker ─► ChangeDetector ─► IndexWriter (batched transactions)
+ (find root)     (getattrlistbulk,   (pure: updates,    (files + fts_names together;
+                  4 dirs at once)     moves, additions,   missing marked last)
+                                      missing)
 ```
-1. **Walk** with `getattrlistbulk` (name, type, size, mtime, birthtime, file ID per entry), one directory per task, about 4 threads.
-   S0: 42 ms for 100k files, against 751 ms for `FileManager`. Rules match the legacy walker: dotfiles and junk skipped, symlinks skipped,
-   packages (`.app`, `.photoslibrary`, …) indexed as one file, other filesystems not entered.
-2. **Normalise** every path to NFC at this boundary. Swift `String` equality ignores normalisation, but SQLite's does not.
-3. **Reconcile** against `(root_id, rel_path)`: unchanged entries are skipped; changed ones get stats updated and dependents re-queued
-   (thumb, text); new ones go to the relink candidates; unseen ones are marked missing (or **offline** if the volume is unmounted).
-   A cancelled scan never marks anything missing.
-4. **Background jobs** run in priority order: items visible in the grid first. They are resumable and cancellable; progress is an `AsyncStream`.
-5. **Live updates**: FSEvents streams per root, debounced (~500 ms), targeted re-stat of the affected paths. The last event ID per root is
-   stored, so on launch the stream resumes from it instead of rescanning. A full reconcile runs when history was dropped
-   (`MustScanSubDirs`, a changed `FSEventsCopyUUIDForDevice`) and on volume mount.
+1. **Locate** the root by volume UUID at any mount point, falling back to its bookmark. An unmounted volume marks the root and
+   its files `offline`; a vanished folder marks the root `missing` and its files `offline`.
+2. **Walk** with `getattrlistbulk` (name, type, size, mtime, birthtime, file ID per entry), up to 4 directories at once.
+   `IndexingRules` match the legacy walker where a shared database needs it: dotfiles and junk skipped, symlinks skipped,
+   packages (`.app`, `.photoslibrary`, …) indexed as one file, other file systems not entered. Junk-named folders such as
+   `$RECYCLE.BIN` are not entered (an improvement).
+3. **Keep names byte-exact** (replaces the earlier NFC plan). The legacy scanner stores names as the file system returns
+   them, so normalising would make both apps rewrite each other's rows. Swift `String` equality ignores normalisation and
+   SQLite's does not, so the scanner compares paths by their UTF-8 bytes (`PathKey`).
+4. **Detect changes** against `(root_id, rel_path)` in `ChangeDetector`: unchanged entries are skipped, changed ones updated,
+   vanished rows matched to new files by the relink cascade (2.6), and the rest marked missing. Files below an unreadable
+   folder are left alone.
+5. **Write** with `IndexWriter`: batches of 2,000 per transaction, kind and UTI from `FileClassifier`, missing marks in the
+   final transaction, so a cancelled or failed scan never marks anything missing.
+
+Planned:
+- **Background jobs** (S4–S10): metadata, `quick_hash`, thumbnails and content text, queued after a scan in priority order
+  (items visible in the grid first), resumable and cancellable, progress as an `AsyncStream`.
+- **Live updates** (S9): FSEvents streams per root, debounced (~500 ms), targeted re-stat of the affected paths. The last event
+  ID per root is stored, so on launch the stream resumes from it instead of rescanning. A full scan runs when history was
+  dropped (`MustScanSubDirs`, a changed `FSEventsCopyUUIDForDevice`) and on volume mount.
 
 ### 2.6 File identity and relinking
 Relink cascade. Each step accepts **only unique 1:1 matches**, and later steps need more user involvement:
 
-| # | Signal | Handles | Auto? |
-|---|---|---|---|
-| 1 | Same volume + same `fs_file_id` (+ size sanity check) | rename, move within volume, even with edits | yes |
-| 2 | `quick_hash` + size | move across volumes, copy to new drive, rename | yes |
-| 3 | name + size + mtime | move where IDs/hashes were unavailable | yes |
-| 4 | size + mtime | rename + move | yes, flagged for review |
-| 5 | name only | moved **and** edited | suggested, user confirms |
+| # | Signal | Handles | Auto? | Status |
+|---|---|---|---|---|
+| 1 | Same volume + same `fs_file_id` (+ same name or size) | rename, move within volume, even with edits | yes | implemented (S2) |
+| 2 | `quick_hash` + size | move across volumes, copy to new drive, rename | yes | planned (S9) |
+| 3 | name + size + mtime | move where IDs/hashes were unavailable | yes | implemented (S2) |
+| 4 | size + mtime, files ≥ 4 KB | rename + move | yes (review flag planned) | implemented (S2) |
+| 5 | name only | moved **and** edited | suggested, user confirms | planned (S9) |
 
 External drives:
 - Roots are anchored to a **volume UUID**, not a mount path. If `/Volumes/Photos` comes back as `/Volumes/Photos 1`, we
   re-resolve it automatically. Unmounting marks the root `offline` instead of `missing`: files stay visible
-  (greyed, thumbnails from cache, metadata searchable), and nothing is deleted.
-- Volume mount/unmount/rename comes from `NSWorkspace` notifications (DiskArbitration only if we need pre-unmount callbacks) and triggers a reconcile.
-- A root's **security-scoped bookmark** also records the folder's file ID, so resolving it finds a root folder that was renamed or moved on the same volume.
-- FSEvents rename events arrive as (old, new) pairs with file IDs, so moves seen while the app runs are relinked directly; the cascade
-  handles changes made while it was closed.
+  (their rows, tags and fields are kept; greyed cached thumbnails once S4 adds them), and nothing is deleted.
+  Implemented in S2: a scan finds the volume at its new mount point; tested with a detached and reattached disk image.
+- Planned (S9): volume mount/unmount/rename comes from `NSWorkspace` notifications (DiskArbitration only if we need
+  pre-unmount callbacks) and triggers a scan. Until then, scans run when the user asks.
+- A root's **bookmark** also records the folder's file ID, so resolving it finds a root folder that was renamed or moved on
+  the same volume (implemented in S2; security-scoped once the app is sandboxed).
+- Planned (S9): FSEvents rename events arrive as (old, new) pairs with file IDs, so moves seen while the app runs are relinked
+  directly; the cascade handles changes made while it was closed.
 - Size + mtime matching uses exact integer milliseconds from `stat`/`getattrlistbulk`. `URLResourceValues` dates are off by 1 ms
   for some files (S0) and must not be used for identity.
-- **Manual relink UI**: "Locate root…" re-points a whole root, so every file follows with one action. "Locate file…" handles a single file,
+- **Manual relink UI** (planned, S9): "Locate root…" re-points a whole root, so every file follows with one action. "Locate file…" handles a single file,
   then offers to apply the same path change to its siblings.
 
 ### 2.7 Search and smart collections
-**Query AST** (Swift `indirect enum Query: Codable`, stored as versioned JSON in `collections.query`; same JSON shape as planned for Rust):
+*Planned (S6–S7). Today the schema's `fts_names` table is kept up to date by the scanner.*
+
+**Query AST** (Swift `indirect enum Query: Codable`, stored as versioned JSON in `collections.query`):
 ```
 Query = And[Query] | Or[Query] | Not(Query) | Pred
 Pred  = Tag{id, include_descendants} | Untagged
@@ -312,9 +355,12 @@ Pred  = Tag{id, include_descendants} | Untagged
 - Tag autocomplete is served from an in-memory `TagIndex` (names, aliases, closure) held by the `TagGraph` actor and rebuilt incrementally on tag edits.
   It is like TagStudio's tag cache, but ours.
 
-Performance target: < 50 ms for typical queries on 250k files on an M-series Mac. Benchmarks live in `crates-bench` (CratesCore).
+Performance target: < 50 ms for typical queries on 250k files on an M-series Mac. Scan benchmarks exist as opt-in package tests
+(`ScanBenchmarkTests`); query benchmarks will join them.
 
 ### 2.8 Thumbnails and previews
+*Planned (S4, S8). The design is backed by S0 measurements.*
+
 **Generation:** `QLThumbnailGenerator` covers images (including HEIC/RAW), PDF, video, Office/iWork, fonts, 3D and any type with an
 installed Quick Look extension. Requests ask for all representation types, so a cell shows the type icon at once (0.1–0.3 ms in S0)
 and the real thumbnail when ready (9–11 ms p50). Four to six requests run in flight (throughput stops improving at 8). Requests for cells that
@@ -332,6 +378,9 @@ a user budget (default 2 GB). Failures are recorded with the generator version, 
 and plain text or Markdown rendered natively.
 
 ### 2.9 User interface
+*Today (S2): a library list window and a window per library with its folders, Add Folder (open panel or drag and drop),
+scanning with progress, and totals by kind. The rest of this section is the target design (S3–S5).*
+
 - **Window:** `NavigationSplitView` (sidebar, content, `.inspector`), unified toolbar, `.searchable` with tokens, commands and menus.
 - **Grid:** `NSCollectionView` in `NSViewRepresentable` with a custom O(1) layout (uniform grid; justified rows from stored aspect ratios).
   Cells are AppKit with layer-backed images, never `NSHostingView` per cell. S0: 0 dropped frames at 100k and 1M items, p95
@@ -342,16 +391,18 @@ and plain text or Markdown rendered natively.
 - Drag files out to Finder and other apps, and drop in to add roots. Quick Look on Space. Keyboard-first navigation.
 
 ### 2.10 Safety model
-- `CratesCore` opens user files read-only. `FileOps` is the only exception, and its API takes a `ConfirmedOp` value that only the
-  confirmation flow can create.
-- Operations: rename, move, trash (`FileManager.trashItem`, never `unlink`), reveal in Finder, open with the default app.
+- `CratesCore` never writes to user folders: the scanner only reads directory metadata (implemented). The planned `FileOps`
+  module (S9) will be the only exception, and its API takes a `ConfirmedOp` value that only the confirmation flow can create.
+- Planned operations: rename, move, trash (`FileManager.trashItem`, never `unlink`), reveal in Finder, open with the default app.
   Each is journaled in `file_op_log` with its inverse, and undone through `UndoManager`.
 - Nothing is written into user folders unless "portable library" mode or beside-file sidecars are explicitly enabled.
-- `library.db` is backed up daily and before every migration.
+- `library.db` and `app.db` are backed up before Crates first writes to them, then at most once a day (verified copies, never
+  overwritten or deleted by Crates; implemented in S2). Restore procedure: [RECOVERY.md](RECOVERY.md).
 
 ### 2.11 Dependencies
-Apple frameworks: SwiftUI, AppKit, QuickLookThumbnailing, Quartz (Quick Look UI), PDFKit, AVKit, ImageIO, UniformTypeIdentifiers,
-CoreServices (FSEvents), CryptoKit. Third party: **GRDB** (MIT) only. System SQLite (3.54 on macOS 27; ≥ 3.43 needed for
+Used today: SwiftUI, Foundation, UniformTypeIdentifiers, os (logging) and **GRDB** (MIT), the only third-party dependency.
+Planned additions are Apple frameworks only: AppKit views, QuickLookThumbnailing, Quartz (Quick Look UI), PDFKit, AVKit, ImageIO,
+CoreServices (FSEvents), CryptoKit. System SQLite (3.54 on macOS 27; ≥ 3.43 needed for
 `contentless_delete`). A bundled SQLite build is an option if a supported OS ships an older one.
 
 ---
@@ -369,36 +420,38 @@ CoreServices (FSEvents), CryptoKit. Third party: **GRDB** (MIT) only. System SQL
 | # | Milestone | Scope | Done when |
 |---|---|---|---|
 | **S0** ✅ | Feasibility spikes | Grid, thumbnails, GRDB compatibility, scanning, memory | All gates passed (see S0-FEASIBILITY.md) |
-| S1 | Core foundation | `CratesCore` package, GRDB pool, `.sql` migrations + parity test, AppStore registry, models, ported tests, CI | Swift opens, creates and lists libraries that the Tauri app can also open |
-| S2 | Volumes, scanner, relink | Volume identity, bookmarks, getattrlistbulk walker, NFC paths, reconcile, relink planner, `crates-bench` | Parity tests: identical DB dumps to Rust on all fixtures; benchmarks recorded |
-| S3 | App shell | NavigationSplitView, sidebar, library picker, add folder, scan progress, menus | Create a library, add folders, watch them scan |
+| **S1** ✅ | Core foundation | `CratesCore` package, GRDB pool, `.sql` migrations + parity test, `LibraryRegistry`, models, ported tests (CI not set up yet) | Swift opens, creates and lists libraries that the Tauri app can also open |
+| **S2** ✅ | Volumes, scanner, relink, backups | Volume identity, bookmarks, getattrlistbulk walker, byte-exact paths, change detection, relink planner, verified backups, benchmarks | Parity: identical rows to Rust on generated fixtures; benchmarks recorded (see S2 notes) |
+| S3 | App shell | NavigationSplitView, sidebar, library picker, menus; brings S2's folder and scan views into the main window | One window to create a library, add folders and watch them scan |
 | S4 | Grid, list, thumbnails = **M2 parity** | Result sets, NSCollectionView grid, NSTableView list, ThumbnailService, inspector basics, Space Quick Look, drag out | Smooth at 100k; offline drives show cached thumbnails → **Tauri app frozen and archived** |
 | S5 | Tags (M3) | Tag CRUD, colours, aliases, closure, NSOutlineView tree, token-field tagging, drag-to-tag, undo | Searching a parent tag returns descendants' files |
 | S6 | Search (M4) | AST, parser, compiler, FTS5, search tokens, sort modes, live observation | < 50 ms on 250k files |
 | S7 | Fields and collections (M5) | Field defs and values, manual and smart collections, rule builder, justified layout | Saved search ↔ smart collection round-trips |
 | S8 | Previews (M6) | QLPreviewView, PDFKit, AVKit, text | Every type previews or falls back to Quick Look |
-| S9 | Robustness (M7) | FSEvents resume, mount monitor, relink UI, backups, FileOps + undo | Unplug/replug keeps tags; files moved while closed relink without a full rescan |
+| S9 | Robustness (M7) | FSEvents resume, mount monitor, relink UI, backup retention and restore UI, FileOps + undo | Unplug/replug keeps tags; files moved while closed relink without a full rescan |
 | S10 | Content search (M8) | Text extraction, `fts_content`, duplicate finder | Find a PDF by a sentence inside it |
 | S11 | Interop (M9) | XMP/JSON sidecars, portable libraries, Core Spotlight, App Intents | Tags round-trip into Lightroom via XMP |
 
-### 3.3 Migration rules
+### 3.3 Rules while both apps exist
 - Each milestone starts only after the previous one has been reviewed.
 - The schema is the contract: migrations stay append-only and identical in both apps until S4.
-- Parity is checked by tests: fixture folders are scanned by both implementations and the database dumps compared.
-- Every Rust test gets a Swift counterpart before its feature counts as done.
-- `library.db` is backed up before the Swift app first opens it. The thumbnail cache is regenerated (new generator version).
+- Parity is checked by tests: fixture folders are scanned by both implementations and the rows compared
+  (`Tools/legacy-check/compare-scans.sh`).
+- Behaviour of the legacy app that Crates keeps is covered by Swift tests; deliberate differences are documented (see the S2 notes).
+- `library.db` and `app.db` are backed up before the Swift app first writes to them (implemented in S2). The thumbnail cache
+  will be regenerated (new generator version).
 - After S4 the Tauri app is tagged and removed from `main`; its history stays in git.
-- S0 spike code is archived at tag `s0-spikes` and is not part of `main`.
+- S0 spike code is archived at the local tag `s0-spikes` (not published) and is not part of `main`.
 
 ---
 
 ## Decisions (2026-12-13)
 1. **Distribution: direct download (notarised, Developer ID DMG) first.** No sandbox, so FSEvents, QuickLook, external drives
    and an optional ffmpeg sidecar all work without entitlement friction. The code stays **sandbox-ready**: every root stores a
-   security-scoped bookmark from day 1, so a Mac App Store build stays possible later.
-2. **Portable libraries: later (M9).** The schema already anchors roots to volume UUIDs with relative paths, so moving
+   bookmark from day 1 (S2), which a sandboxed build would make security-scoped, so a Mac App Store build stays possible later.
+2. **Portable libraries: later (M9, native milestone S11).** The schema already anchors roots to volume UUIDs with relative paths, so moving
    `library.db` onto a drive later needs no migration.
-3. **Import: index-in-place is the default and the only v1 mode.** An Eagle-style "copy into a managed folder" comes in M9 as an
+3. **Import: index-in-place is the default and the only v1 mode.** An Eagle-style "copy into a managed folder" comes in M9 (S11) as an
    explicit `file_ops` action with a confirmation sheet. Originals are copied, never moved.
 4. **Sidecar export: yes.** It is opt-in and per-library:
    - **Export folder mode (default):** writes `<export>/<root>/<rel_path>.xmp` + `.json` mirrors. User folders are untouched.
@@ -408,12 +461,106 @@ CoreServices (FSEvents), CryptoKit. Third party: **GRDB** (MIT) only. System SQL
    - JSON sidecars carry everything (tag ids, colours, fields, collections membership) for lossless re-import.
 
 ## Decisions (2026-12-14)
-1. **Rebuild natively** in Swift/SwiftUI/AppKit with GRDB, using a parallel migration: the Tauri app stays as the reference until M2 parity (S4).
-2. **Product name: Crates.** The repository lives at `~/Documents/Study/Projects/Crates`. The bundle identifier and data location are unchanged.
+1. **Build Crates natively** in Swift/SwiftUI/AppKit with GRDB. The Tauri app stays usable as the reference until Crates reaches
+   M2 parity (S4); see [Direction](#direction-2026-12-14) for how it is used.
+2. **Product name: Crates**, for the app and the repository. The data location is unchanged; the bundle identifier became `dev.filelibrary.crates` in S2.
 3. **Grid: NSCollectionView** (S0: 3–5× less main-thread work than LazyVGrid at equal smoothness).
-4. **Scanner: getattrlistbulk**; file identity uses exact integer timestamps; paths are NFC-normalised.
+4. **Scanner: getattrlistbulk**; file identity uses exact integer timestamps. ~~Paths are NFC-normalised~~: superseded in
+   S2, paths are stored byte-exact (see S2 notes).
 5. **Migrations: `user_version` runner over `.sql` files**, not GRDB's migrator, so both apps agree on the version.
 6. **Minimum macOS 15.** Xcode is required for development.
+
+## S1 notes (2026-12-14)
+1. **Opening never migrates; listing never writes data.** `DatabaseFactory` opens, `Migrator` migrates, `LibraryRegistry`
+   decides when. Opening is still not a read-only open: GRDB's WAL setup can create and drop a table, and SQLite creates
+   `-wal`/`-shm` files. Apple's SQLite can't open a WAL database read-only when its `-shm` file is missing (Rust's bundled
+   SQLite can), so listing uses a normal connection that only runs `SELECT`s.
+2. **Problems are reported, not hidden.** Each listed library carries a status: available (with counts), missing, newer
+   schema, or unreadable (with the reason). The Tauri app shows zero counts in every such case. Opening refuses a missing,
+   unreadable or emptied `library.db` instead of recreating an empty library, which the Tauri app would do.
+3. **Per-connection settings are set on every connection** through GRDB's `prepareDatabase`, because GRDB itself sets
+   `synchronous` only on the WAL writer and gives pool readers a 10 s busy timeout.
+4. **Debug builds never use the default data location**: they need `-CratesDataDirectory`.
+5. **Library names are limited to 120 Unicode scalars**, as Rust counts `chars()`, not 120 grapheme clusters.
+6. **Fixture:** `Packages/CratesCore/Tests/CratesCoreTests/Fixtures/tauri-v2` was written by the legacy core itself (via `Tools/legacy-check`)
+   from generated files, then anonymised and vacuumed.
+
+## Direction (2026-12-14)
+Crates is a new native macOS application, designed from scratch. The Tauri/Rust app is a **reference and a source of data
+compatibility requirements**, not an architectural blueprint. Its algorithms are reused only where they are the right answer,
+its limitations are fixed rather than reproduced, and compatibility is kept exactly where a shared database requires it.
+
+## S2 notes (2026-12-14)
+
+### Scanner architecture
+```
+LibraryIndexer (actor) ── claims a root, refuses a second scan of it
+   └─ ScanPipeline.run (@concurrent, off every actor)
+        1. VolumeLocator.locate ── volume UUID → mount point; else bookmark; else offline / folder missing
+        2. snapshot of the root's rows (one read)
+        3. DirectoryWalker ──AsyncThrowingStream<DirectoryListing>──► ChangeDetector.observe
+              getattrlistbulk, 4 directories at once (TaskGroup), IndexingRules decide what counts
+        4. ChangeDetector.plan ── updates · moves (relink) · additions · missing   (pure, no I/O)
+        5. IndexWriter.apply ── batches of 2 000 per transaction; FileClassifier per extension; missing marked last
+```
+Each component has one job and is tested on its own: `IndexingRules` (what is a library file, extensions),
+`FileClassifier` (kind + UTI), `DirectoryWalker` (file system only), `ChangeDetector` (pure value logic),
+`IndexWriter` (database only), `VolumeLocator` (volumes and bookmarks). `Library` is the public entry point
+(`roots()`, `addRoot(at:)`, `statistics()`, `indexer.scan(rootID:progress:)`).
+
+Concurrency: the actor holds only the set of running scans, so it is never blocked; the walk, comparison and writes run in the
+`@concurrent` pipeline. Directory reads block in the kernel, so at most 4 run at once, leaving Swift's cooperative threads free.
+Cancellation flows from the caller's task into the stream (its `onTermination` cancels the walk) and the writer
+(`Task.checkCancellation()` before every batch). Progress is delivered at most every 100 ms.
+
+### Failure behaviour
+- **Unreadable folder**: reported (`unreadableFolders`); files the index knows below it are left as they are, not marked missing.
+- **Volume not mounted**: root `offline`, its files `offline`; nothing else changes. Found again by UUID at any mount point.
+- **Root folder gone** (volume mounted): root `missing`, files `offline`. A renamed or moved root is found through its bookmark,
+  and the stored path and bookmark are updated.
+- **Cancelled walk**: writes no file rows. **Cancelled or failed save**: committed batches stay, the failing batch rolls back
+  whole (file row and search entry together), and no file is ever marked missing; the next scan completes the work.
+- **Names that aren't UTF-8** can't be stored as TEXT and are counted as `skippedEntries`.
+
+### Backups and recovery
+- Made by `DatabaseBackup` before the first connection that can write: `LibraryRegistry.init` for an existing `app.db`,
+  `LibraryRegistry.openLibrary` for `library.db` (after checking it, before migrating). If no backup can be made, the call
+  throws `backupFailed` and nothing is written.
+- Method: SQLite's online backup API (so rows still in the `-wal` file are included) into `<name>.partial`, switched to a
+  standalone rollback-journal file, then verified (`integrity_check`, same `user_version`, same schema) and only then renamed.
+  Names are UTC timestamps with `-2`, `-3`… on a collision; nothing is overwritten. A backup younger than 24 h is reused.
+- Crates never deletes backups (a retention policy is planned with the settings UI).
+- Restore: `DatabaseBackup.restore` (verified first; the current files move to `backups/replaced-<time>-<id>/`), or by hand: [RECOVERY.md](RECOVERY.md).
+
+### Differences from the legacy scanner (deliberate)
+| Area | Legacy | Crates |
+|---|---|---|
+| Junk-named folders (`$RECYCLE.BIN`) | name skipped, contents indexed | not entered |
+| Unreadable folder | files below it marked missing | left unchanged, reported |
+| Root folder deleted | treated like an unmounted drive | root `missing`; renamed roots found via bookmark |
+| Bookmarks | none | stored on add, refreshed when stale |
+| Cancelled scan | flushes pending updates | walk cancellation writes nothing |
+| Kind for extensions outside the table | `other` | asked of UTType (`m4b` → audio, `webarchive` → document) |
+| `files.uti` | empty | the file's UTI where the system knows it |
+
+Kept on purpose because a shared database needs them: byte-exact names, inclusion rules, column meanings (ms timestamps,
+0 for pre-1970 mtimes, inode as `fs_file_id`, size 0 for packages), the relink cascade with unique matches only, volume
+anchoring. The one row difference with both apps scanning the same root is a `$RECYCLE.BIN` file, which the legacy app keeps `ok`
+and Crates marks `missing`; it ends when the legacy app is retired (S4).
+
+### Measurements (Apple silicon, internal SSD, release builds)
+`Tools/legacy-check/compare-scans.sh` on generated content (`make_scan_content.py`, 100 000 bulk files + 40 edge cases, 550 MB):
+
+| | Legacy (Rust) | Crates |
+|---|---|---|
+| First scan, 100 039 files | 1 099 ms | 1 425 ms |
+| Rescan, nothing changed | 169–197 ms | 241–281 ms |
+| Rows identical (all columns compared) | | 100 039 of 100 039 shared |
+
+Crates stages on the same folder (`ScanBenchmarkTests`): walk 100 ms (1 directory at a time: 266 ms; 16: 89 ms), detection 3 ms
+(empty index) / 75 ms (full index), reading the index 84 ms, writing 100 039 new rows with search entries 1.2 s. Writing dominates
+and runs the same SQL as the legacy scanner; skipping GRDB's argument validation saved only 3 %, so the difference is in
+SQLite itself (Apple's system build vs the bundled build in rusqlite).
 
 ## UI direction: current Apple Human Interface Guidelines
 - **Native window chrome**: the system draws it (unified toolbar, sidebar material, current macOS glass controls), so it follows

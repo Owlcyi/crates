@@ -1,0 +1,14 @@
+# Checks the Swift app against the legacy Rust core, using that core's own code.
+# Removed together with legacy/ once the Tauri app is retired.
+[package]
+name = "legacy-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone: not part of the legacy workspace, so building here never touches legacy/.
+[workspace]
+
+[dependencies]
+flib-core = { path = "../../legacy/tauri/crates/core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
