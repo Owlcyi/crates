@@ -1,8 +1,22 @@
+# macOS
+.DS_Store
+
+# Secrets
+.env*
+
+# Logs
+*.log
+
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Legacy Tauri app (legacy/tauri)
 node_modules/
 dist/
 target/
-.DS_Store
-*.log
 tsconfig.tsbuildinfo
-src-tauri/gen/
-.env*
+legacy/tauri/src-tauri/gen/

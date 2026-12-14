@@ -1,6 +1,9 @@
 # Library: How It Works
 
 > Version 0.1 · December 2026 · Covers milestones M0–M2 (libraries, folder indexing, thumbnails)
+>
+> **Legacy:** this documents the Tauri implementation, kept in `legacy/tauri/` as the reference for the native
+> Swift migration. Paths below are relative to `legacy/tauri/`. Current architecture: [../../docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md).
 
 This document has two parts:
 
@@ -211,20 +214,18 @@ Library is a local-first desktop app built with **Tauri 2**:
 3. **Testable core.** `flib-core` has no Tauri dependency, so it is unit-tested and benchmarked from a CLI.
 4. **One source of truth per concern.** Schema in `db/schema.rs`; IPC types mirrored in `src/lib/types.ts`.
 
-The design rationale and the TagStudio research are in [ARCHITECTURE.md](ARCHITECTURE.md).
+The design rationale and the TagStudio research are in [ARCHITECTURE.md](../../docs/ARCHITECTURE.md).
 
 ## 2. Repository layout
 
 ```
-file-library/
+legacy/tauri/
 ├─ Cargo.toml                 Cargo workspace (core, cli, src-tauri)
 ├─ package.json               Frontend + Tauri CLI scripts
 ├─ vite.config.ts             Vite (port 1420, ignores Rust dirs)
 ├─ index.html
-├─ assets/app-icon.svg        Icon source (→ `npx tauri icon`)
-├─ docs/
-│  ├─ ARCHITECTURE.md         Research, design, milestones, decisions
-│  └─ HOW-IT-WORKS.md         This document
+├─ HOW-IT-WORKS.md            This document
+│                             (icon source: ../../Resources/AppIcon.svg; architecture: ../../docs/ARCHITECTURE.md)
 ├─ crates/
 │  ├─ core/src/
 │  │  ├─ lib.rs               Module root, `now_ms()`

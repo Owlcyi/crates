@@ -1,49 +1,62 @@
-# Library
+# Crates
 
-A local-first macOS library for every kind of file: tags (nested, coloured), custom fields,
-smart collections, fast search, thumbnails and previews. **Original files are never moved or modified.**
+A local-first macOS library for every kind of file: nested and coloured tags, custom fields, smart collections,
+fast search, thumbnails and previews. **Original files are never moved or modified.**
 
-Architecture, research notes and decisions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-User guide + developer guide: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
+Crates is being rebuilt as a native macOS app (Swift, SwiftUI + AppKit, GRDB/SQLite). The first implementation
+(Tauri + React + Rust, milestones M0–M2) is kept in [`legacy/tauri/`](legacy/tauri/) as the reference until the
+native app reaches the same point (milestone S4).
 
-## Layout
+| Milestone | Status |
+|---|---|
+| S0 Feasibility spikes | ✅ Done: [results](docs/S0-FEASIBILITY.md) |
+| S1 Core foundation (`CratesCore`, database, migrations) | Next |
+| S2–S11 | Planned: see [ARCHITECTURE.md §3](docs/ARCHITECTURE.md#part-3-delivery-plan) |
+
+## Repository layout
+
 ```
-crates/core/   Rust: database, migrations, library registry, volumes, scanner, paged queries
-crates/cli/    `flib bench-scan <folder>`: indexing/query benchmark
-src-tauri/     Tauri 2 shell: IPC commands, window, capabilities (no fs write access for the UI)
-src/           React + TypeScript + Tailwind UI
-assets/        App icon source (regenerate sizes with `npx tauri icon assets/app-icon.svg -o src-tauri/icons`)
+Resources/        App resources (master app icon; asset catalog, Info.plist and entitlements from S1)
+docs/             ARCHITECTURE.md (the main reference) and S0-FEASIBILITY.md
+legacy/tauri/     Reference implementation: Rust core, React UI, Tauri shell, with its own README and guide
+```
+
+Added from S1 onwards:
+
+```
+Crates.xcodeproj  Xcode project
+App/              App target: SwiftUI scenes and AppKit-backed views
+Packages/CratesCore/
+  Sources/CratesCore/    Storage, model, volumes, indexing, query, tags, thumbnails, file operations
+  Sources/crates-bench/  Benchmark CLI
+  Tests/CratesCoreTests/ Package tests (unit, legacy parity)
+Tests/            App-level tests (UI, integration)
 ```
 
 ## Requirements
-- Node 20+
-- Rust (stable) via [rustup](https://rustup.rs)
-- Xcode Command Line Tools
 
-## Develop
+- macOS 15 or later
+- **Xcode** (the Command Line Tools alone can't build SwiftUI macros)
+- For the legacy app: Node 20+, Rust stable, see [legacy/tauri/README.md](legacy/tauri/README.md)
+
+## Build
+
+Native app: available from S1 (`open Crates.xcodeproj`, or `swift test --package-path Packages/CratesCore`).
+
+Legacy app:
 ```sh
+cd legacy/tauri
 npm install
-npm run tauri dev     # native app with real data in ~/Library/Application Support/dev.filelibrary.desktop
-npm run dev           # browser-only UI preview at http://localhost:1420 with a demo library
+npm run tauri build -- --bundles app   # → legacy/tauri/target/release/bundle/macos/Library.app
 cargo test -p flib-core
 ```
 
-## Build
-```sh
-npm run tauri build   # → src-tauri/target/release/bundle/{macos,dmg}
-```
+Both apps use the same data location, `~/Library/Application Support/dev.filelibrary.desktop/`, and the same database format.
 
-## Status
-- **M0 done:** create/open/rename libraries, schema, UI shell (grid, list, sidebar, inspector).
-- **M1 done:** add folders, incremental scans with live progress, volume-anchored roots (offline drives),
-  automatic relinking of moved/renamed files, paged queries.
-  Benchmark (100k files, release, Apple Silicon): first scan 1.2 s, unchanged rescan 0.13 s, page query 4–16 ms.
-- **M2 done:** QuickLook thumbnails for every file type (photos incl. HEIC/RAW, video frames, PDF pages,
-  Office/iWork, fonts, app icons), cached on disk (2 GB LRU budget), served via `thumb://`, newest-first rendering.
-  Measured: ~38 ms per render (4 threads), 0.4 ms per cached read.
-- **Next, M3:** tags (create, colour, nest, assign; drag-to-tag).
+## Principles
 
-```sh
-cargo run --release -p flib-cli -- bench-scan /path/to/folder
-cargo run --release -p flib-cli -- bench-thumbs /path/to/folder
-```
+- Read-only towards your files. Renames, moves and trash only happen as explicit, confirmed, undoable operations.
+- One SQLite database per library, outside your folders, so read-only folders and external drives work.
+- No network access.
+
+S0 spike code and raw measurements are archived at git tag `s0-spikes` and are not part of `main`.
