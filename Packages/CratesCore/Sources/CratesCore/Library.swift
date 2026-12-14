@@ -86,12 +86,89 @@ public final class Library: Sendable {
         }
     }
 
+    /// What the index holds directly inside a folder: subfolders (with totals for everything below
+    /// them) and files, both sorted by name. Works for roots that are offline or missing, since it only
+    /// reads the database. Ignored files are left out.
+    public func folderContents(of location: FolderLocation) async throws -> FolderContents {
+        try await database.read { db in
+            // Everything below "P/" sorts between "P/" and "P0" byte for byte ("0" follows "/"), which
+            // the (root_id, rel_path) index answers as a range. The root has no prefix.
+            let prefix = location.isRoot ? "" : location.path + "/"
+            let range = location.isRoot ? "" : "AND rel_path >= :low AND rel_path < :high"
+            // SQLite's substr and instr count characters (code points), not bytes.
+            var arguments: StatementArguments = ["root": location.rootID, "start": prefix.unicodeScalars.count + 1]
+            if !location.isRoot {
+                arguments += ["low": prefix, "high": location.path + "0"]
+            }
+
+            let folderRows = try Row.fetchAll(db, sql: """
+                SELECT substr(rest, 1, instr(rest, '/') - 1) AS name, COUNT(*) AS files,
+                       SUM(status IN ('missing', 'offline')) AS unavailable, MAX(mtime) AS latest,
+                       MAX(instr(substr(rest, instr(rest, '/') + 1), '/') > 0) AS nested
+                FROM (SELECT substr(rel_path, :start) AS rest, status, mtime FROM files
+                      WHERE root_id = :root AND status <> 'ignored' \(range))
+                WHERE instr(rest, '/') > 0
+                GROUP BY name
+                """, arguments: arguments)
+            let subfolders = try folderRows.map { row in
+                let name: String = try row.decode(forColumn: "name")
+                return FolderSummary(
+                    location: location.appending(name),
+                    name: name,
+                    fileCount: try row.decode(forColumn: "files"),
+                    unavailableCount: try row.decode(forColumn: "unavailable"),
+                    latestModified: try row.decode(Int64?.self, forColumn: "latest").map(Date.init(unixMilliseconds:)),
+                    hasSubfolders: try row.decode(forColumn: "nested")
+                )
+            }
+
+            let files = try Row.fetchAll(db, sql: """
+                SELECT id, root_id, rel_path, name, ext, kind, uti, size, mtime, btime, added_at, status FROM files
+                WHERE root_id = :root AND status <> 'ignored' \(range) AND instr(substr(rel_path, :start), '/') = 0
+                """, arguments: arguments).map(FileItem.init(row:))
+
+            return FolderContents(
+                location: location,
+                subfolders: subfolders.sorted { Self.finderOrder($0.name, $1.name) },
+                files: files.sorted { Self.finderOrder($0.name, $1.name) }
+            )
+        }
+    }
+
+    /// Finder-like name order: case-insensitive, numbers by value ("file 2" before "file 10").
+    static func finderOrder(_ a: String, _ b: String) -> Bool {
+        switch a.localizedStandardCompare(b) {
+        case .orderedAscending: true
+        case .orderedDescending: false
+        case .orderedSame: Array(a.utf8).lexicographicallyPrecedes(b.utf8) // NFC vs NFD twins: stable order
+        }
+    }
+
     /// Whether one relative path is the other or lies inside it, compared by whole components
     /// ("Photos" overlaps "Photos/2024", not "Photos 2"). The volume's own root overlaps everything.
     static func overlaps(_ a: String, _ b: String) -> Bool {
         let first = a.split(separator: "/"), second = b.split(separator: "/")
         let shorter = min(first.count, second.count)
         return zip(first.prefix(shorter), second.prefix(shorter)).allSatisfy { $0.utf8.elementsEqual($1.utf8) }
+    }
+}
+
+private extension FileItem {
+    init(row: Row) throws {
+        self.init(
+            id: try row.decode(forColumn: "id"),
+            rootID: try row.decode(forColumn: "root_id"),
+            relativePath: try row.decode(forColumn: "rel_path"),
+            name: try row.decode(forColumn: "name"),
+            fileExtension: try row.decode(String?.self, forColumn: "ext") ?? "",
+            kind: try row.decode(String?.self, forColumn: "kind").flatMap(FileKind.init(rawValue:)) ?? .other,
+            typeIdentifier: try row.decode(forColumn: "uti"),
+            size: try row.decode(forColumn: "size"),
+            modified: try row.decode(Int64?.self, forColumn: "mtime").map(Date.init(unixMilliseconds:)),
+            created: try row.decode(Int64?.self, forColumn: "btime").map(Date.init(unixMilliseconds:)),
+            added: Date(unixMilliseconds: try row.decode(forColumn: "added_at")),
+            status: Status(rawValue: try row.decode(forColumn: "status")) ?? .missing
+        )
     }
 }
 

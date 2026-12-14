@@ -68,6 +68,18 @@ struct ScanBenchmarkTests {
             start = clock.now
             let report = try await library.indexer.scan(rootID: root.id)
             print("BENCH full rescan: \(clock.now - start) (\(report.filesSeen) files)")
+
+            // Folder listings, as the browser asks for them: the root, then its largest subfolder.
+            let rootLocation = FolderLocation(rootID: root.id)
+            start = clock.now
+            let top = try await library.folderContents(of: rootLocation)
+            print("BENCH list root: \(clock.now - start) (\(top.subfolders.count) folders, \(top.files.count) files)")
+            if let largest = top.subfolders.max(by: { $0.fileCount < $1.fileCount }) {
+                start = clock.now
+                let contents = try await library.folderContents(of: largest.location)
+                print("BENCH list \(largest.name) (\(largest.fileCount) files below): \(clock.now - start) "
+                    + "(\(contents.subfolders.count) folders, \(contents.files.count) files)")
+            }
             try pool.close()
         }
     }

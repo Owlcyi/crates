@@ -3,23 +3,25 @@ import SwiftUI
 
 @main
 struct CratesApp: App {
-    @State private var model = LibraryListModel(dataDirectory: CratesApp.dataDirectory())
+    @State private var store = LibraryStore(dataDirectory: CratesApp.dataDirectory())
 
     var body: some Scene {
-        Window("Crates", id: "libraries") {
-            LibraryListView(model: model)
-                .frame(minWidth: 420, idealWidth: 560, minHeight: 320, idealHeight: 440)
-        }
-        // A `Window` scene otherwise sizes itself to its content and can't be resized.
-        .windowResizability(.contentMinSize)
-        .defaultSize(width: 560, height: 440)
-
-        // One window per library; opening the same library again brings its window forward.
-        WindowGroup("Library", id: "library", for: UUID.self) { $libraryID in
-            LibraryWindow(libraryID: libraryID, libraries: model)
+        // One window per library. The window's value is the library it shows; switching library
+        // changes it, and a window with no value shows the library picker. File ▸ New Window (⌘N)
+        // opens another window, which starts on the most recently used library.
+        WindowGroup("Crates", id: "main", for: UUID.self) { $libraryID in
+            MainWindow(libraryID: $libraryID, store: store)
+                .frame(minWidth: 820, minHeight: 480)
         }
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 680, height: 480)
+        .defaultSize(width: 1180, height: 740)
+        .windowToolbarStyle(.unified)
+        .commands {
+            SidebarCommands()
+            ToolbarCommands()
+            InspectorCommands()
+            CratesCommands()
+        }
     }
 
     /// `-CratesDataDirectory <folder>` on the command line (read through the argument domain of

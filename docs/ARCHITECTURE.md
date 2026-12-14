@@ -1,6 +1,6 @@
 # Crates: Architecture
 
-Status: v0.5 (2026-12-14) · **Native macOS app** · S0 and S1 complete, S2 complete (in review)
+Status: v0.5 (2026-12-14) · **Native macOS app** · S0–S3 complete
 Stack: Swift 6 · SwiftUI + AppKit · Swift Concurrency · GRDB on SQLite (FTS5). Planned: QuickLookThumbnailing, FSEvents.
 
 This is the single architecture reference for Crates. Related documents:
@@ -104,8 +104,8 @@ which can search again or remove entries. It never touches files on disk.
 
 ## Part 2: Architecture
 
-Part 2 is the target design. What exists today is the storage layer, the library registry, backups, volumes and the scanner
-(S1–S2): sections 2.2–2.6 and 2.10 mark what is implemented, and the [S2 notes](#s2-notes-2026-12-14) describe it in detail.
+Part 2 is the target design. What exists today is the storage layer, the library registry, backups, volumes, the scanner
+(S1–S2) and the app shell (S3): sections 2.2–2.6, 2.9 and 2.10 mark what is implemented, and the S2 and S3 notes describe it.
 Everything not marked as implemented is planned, with the milestone that delivers it.
 
 ### 2.1 Guiding principles
@@ -119,25 +119,32 @@ Everything not marked as implemented is planned, with the milestone that deliver
 5. **One schema, two apps (until S4).** The Swift app and the legacy Tauri app read and write the same `library.db` format.
 
 ### 2.2 Project layout
-What exists now (S2):
+What exists now (S3):
 ```
 Crates/
 ├─ Crates.xcodeproj               Xcode project: the Crates app target and a shared scheme (no test targets yet)
 ├─ App/                           App target (SwiftUI)
-│  ├─ CratesApp.swift               scenes: the library list window and one window per library
-│  ├─ LibraryListModel.swift        list state; opens libraries off the main actor
-│  ├─ LibraryListView.swift         library list, unreadable registry entries, create and rename
-│  ├─ LibraryModel.swift            one library's folders, scans and progress
-│  └─ LibraryView.swift             folders, Add Folder, Scan, live progress, totals by kind
+│  ├─ CratesApp.swift               the window scene (one window per library) and its commands
+│  ├─ Assets.xcassets               app icon (rendered from Resources/AppIcon.svg) and accent colour
+│  ├─ Models/                       LibraryStore (registry, open libraries), LibraryModel (one library: roots,
+│  │                                scans, cached folder listings), BrowserModel (one window: place, history,
+│  │                                listing, selection, sort, filter, inspector subject)
+│  ├─ Commands/                     CratesCommands: File, Go and Library menus through focused values
+│  ├─ Views/                        MainWindow (window states, library dialogs), LibraryPickerView, BrowserView
+│  │                                (split view, toolbar), Sidebar/, Overview/, Browser/ (folder table, banners,
+│  │                                path bar), Inspector/
+│  └─ Support/                      Presentation: kind names, symbols and tints, Finder icons, the library mark
 ├─ Packages/CratesCore/           Swift package, no UI imports
 │  ├─ Sources/CratesCore/
-│  │  ├─ Library.swift              an open library: roots, adding folders, statistics, its indexer
+│  │  ├─ Library.swift              an open library: roots, adding folders, statistics, folder listings, its indexer
 │  │  ├─ CratesError.swift, Logging.swift
 │  │  ├─ Storage/                   DatabaseFactory, Migrator + Migrations/*.sql, LibraryRegistry, DatabaseBackup
-│  │  ├─ Model/                     LibrarySummary (+ LibraryListing), LibraryRoot (+ LibraryStatistics), ScanProgress
+│  │  ├─ Model/                     LibrarySummary (+ LibraryListing), LibraryRoot (+ LibraryStatistics), ScanProgress,
+│  │  │                             FolderLocation (+ NavigationHistory), FolderContents (FolderSummary, FileItem)
 │  │  ├─ Volumes/                   VolumeLocator: volume identity, mount lookup, bookmarks
 │  │  └─ Indexing/                  DirectoryWalker, IndexingRules, FileClassifier, ChangeDetector, IndexWriter, LibraryIndexer
-│  └─ Tests/CratesCoreTests/      unit, scanner, backup, legacy-compatibility and opt-in benchmark tests; Fixtures/tauri-v2
+│  └─ Tests/CratesCoreTests/      unit, scanner, folder browsing, backup, legacy-compatibility and opt-in benchmark
+│                                   tests; Fixtures/tauri-v2
 ├─ Resources/                     AppIcon.svg (master icon)
 ├─ Tools/legacy-check/            Rust tool: builds legacy fixtures, reads Swift-written data back, compares scanners
 ├─ docs/                          ARCHITECTURE.md (this file), RECOVERY.md, S0-FEASIBILITY.md
@@ -146,8 +153,8 @@ Crates/
 Planned additions, created with their milestone (empty placeholder folders are not committed):
 `CratesCore/Query/` (S6: AST, parser, SQL compiler, result sets), `CratesCore/Tags/` (S5: `TagGraph`, closure maintenance),
 `CratesCore/Thumbnails/` (S4: `ThumbnailService`, caches), `CratesCore/FileOps/` (S9: confirmed operations, op log),
-`Volumes/VolumeMonitor` and `Indexing/FSEventWatcher` (S9), app-level tests in a root `Tests/` folder, and an asset catalog
-and entitlements in `Resources/`. SwiftPM requires a package's tests to live inside the package, which is why package tests
+`Volumes/VolumeMonitor` and `Indexing/FSEventWatcher` (S9), app-level tests in a root `Tests/` folder, and entitlements in
+`Resources/`. SwiftPM requires a package's tests to live inside the package, which is why package tests
 and future app tests are in different folders.
 
 Concurrency, as implemented:
@@ -157,8 +164,9 @@ Concurrency, as implemented:
   refused while different roots scan in parallel. The work runs in `ScanPipeline.run`, a `@concurrent` function off every
   actor; `DirectoryWalker` reads up to 4 directories at once in a `TaskGroup` and streams them as an `AsyncThrowingStream`.
   Cancelling the caller's task cancels the walk and the writer.
-- **App:** view models (`LibraryListModel`, `LibraryModel`) are `@MainActor @Observable`. Blocking registry calls run in a
-  `@concurrent` helper; scan progress reaches the main actor through an `AsyncStream`.
+- **App:** models (`LibraryStore`, `LibraryModel`, `BrowserModel`) are `@MainActor @Observable`. Blocking registry calls run
+  in a `@concurrent` helper; folder listings are async GRDB reads; scan progress reaches the main actor through an
+  `AsyncStream`.
 - Swift 6 language mode throughout.
 
 Planned (S4–S9): `ThumbnailService`, `VolumeMonitor`, `FSEventWatcher` and `TagGraph` actors, and live UI updates through
@@ -378,8 +386,10 @@ a user budget (default 2 GB). Failures are recorded with the generator version, 
 and plain text or Markdown rendered natively.
 
 ### 2.9 User interface
-*Today (S2): a library list window and a window per library with its folders, Add Folder (open panel or drag and drop),
-scanning with progress, and totals by kind. The rest of this section is the target design (S3–S5).*
+*Today (S3): one window per library with a sidebar (library switcher, overview, lazy folder tree), a library overview, a
+folder browser (SwiftUI `Table` of subfolders and files, sortable, filtered by the toolbar search field), an inspector, a
+library picker, and menus; see the S3 notes. The grid, `NSTableView` list, thumbnails and tag tree below are the target
+design (S4–S5); S4 replaces the S3 table with the result-set list.*
 
 - **Window:** `NavigationSplitView` (sidebar, content, `.inspector`), unified toolbar, `.searchable` with tokens, commands and menus.
 - **Grid:** `NSCollectionView` in `NSViewRepresentable` with a custom O(1) layout (uniform grid; justified rows from stored aspect ratios).
@@ -417,12 +427,13 @@ CoreServices (FSEvents), CryptoKit. System SQLite (3.54 on macOS 27; ≥ 3.43 ne
 | M2 Grid | QuickLook thumbnails, cache + eviction, virtualised grid and list, inspector | ~38 ms per render, 0.4 ms per cached read |
 
 ### 3.2 Native milestones
+
 | # | Milestone | Scope | Done when |
 |---|---|---|---|
 | **S0** ✅ | Feasibility spikes | Grid, thumbnails, GRDB compatibility, scanning, memory | All gates passed (see S0-FEASIBILITY.md) |
 | **S1** ✅ | Core foundation | `CratesCore` package, GRDB pool, `.sql` migrations + parity test, `LibraryRegistry`, models, ported tests (CI not set up yet) | Swift opens, creates and lists libraries that the Tauri app can also open |
 | **S2** ✅ | Volumes, scanner, relink, backups | Volume identity, bookmarks, getattrlistbulk walker, byte-exact paths, change detection, relink planner, verified backups, benchmarks | Parity: identical rows to Rust on generated fixtures; benchmarks recorded (see S2 notes) |
-| S3 | App shell | NavigationSplitView, sidebar, library picker, menus; brings S2's folder and scan views into the main window | One window to create a library, add folders and watch them scan |
+| **S3** ✅ | App shell and navigation | NavigationSplitView, sidebar with library switcher and folder tree, overview, folder browser, inspector, library picker, menus, back/forward | One window to create a library, add folders, watch them scan and browse what was indexed (see S3 notes) |
 | S4 | Grid, list, thumbnails = **M2 parity** | Result sets, NSCollectionView grid, NSTableView list, ThumbnailService, inspector basics, Space Quick Look, drag out | Smooth at 100k; offline drives show cached thumbnails → **Tauri app frozen and archived** |
 | S5 | Tags (M3) | Tag CRUD, colours, aliases, closure, NSOutlineView tree, token-field tagging, drag-to-tag, undo | Searching a parent tag returns descendants' files |
 | S6 | Search (M4) | AST, parser, compiler, FTS5, search tokens, sort modes, live observation | < 50 ms on 250k files |
@@ -562,10 +573,70 @@ Crates stages on the same folder (`ScanBenchmarkTests`): walk 100 ms (1 director
 and runs the same SQL as the legacy scanner; skipping GRDB's argument validation saved only 3 %, so the difference is in
 SQLite itself (Apple's system build vs the bundled build in rusqlite).
 
+## S3 notes (2026-12-14)
+
+### What the window is
+- **One window per library.** `WindowGroup(id: "main", for: UUID.self)`: the window's value is the library it shows.
+  Switching library (sidebar switcher) changes that value; File ▸ New Window (⌘N) opens another window, which starts on the
+  most recently used library that can be opened. A window with no value shows the **library picker** (also Library ▸ Show All
+  Libraries, ⇧⌘L). Replaces S2's separate list window, and lets macOS restore each window's library.
+- **States, each with its own view:** loading the library list; the list failed (including a Debug build started without
+  `-CratesDataDirectory`); no libraries; the picker (missing, corrupted, newer-schema libraries and unreadable registry rows
+  explained and not openable); opening a library; a library that failed to open, with the way back to the picker; a library
+  with no folders; a folder never scanned; a root whose drive isn't connected or whose folder is gone (banner, remembered
+  files still listed, Finder actions disabled); a scan running (banner with progress and Stop); an empty folder; a filter
+  with no matches; nothing selected in the sidebar.
+- **Layout:** `NavigationSplitView` with an `.inspector`. Minimum 820×480, default 1180×740, `.windowResizability(.contentMinSize)`.
+  - *Sidebar:* the library switcher (Crates' mark, name and totals; a menu with every library, New, Rename, Show All); a
+    **Library** section (Overview); a **Folders** section with each root and its subfolders as a tree; Add Folders at the
+    bottom. Collections and Tags arrive as sections of their own (`SidebarItem` gains a case each); nothing is shown for them
+    before they exist.
+  - *Content:* the **overview** (totals, a proportional bar of kinds with a legend, a card per folder with its status and
+    scan) or the **folder browser** (direct subfolders, then files; Name, Date Modified, Size, Kind; sortable; double-click
+    opens a folder in place or a file in its default app; context menu Open and Show in Finder; a path bar with every
+    ancestor as a button and the folder's counts).
+  - *Inspector:* grouped form for the library, a root, a folder, a file (Finder icon, kind, size, dates, UTI, location) or
+    a multiple selection. Later milestones add sections (tags, fields) beside "Information".
+- **Toolbar:** back/forward (navigation group), Scan (this folder's root; every root from the overview) or Stop, Add Folders,
+  inspector toggle, and in folders a search field that filters the current folder by name. Library-wide search is S6.
+- **Menus:** File ▸ New Library…, Add Folders… (⇧⌘O); Edit ▸ Find in Folder (⌘F); Go ▸ Back (⌘[), Forward (⌘]), Enclosing Folder (⌘↑), Open (⌘↓),
+  Library Overview (⌘0); Library ▸ Scan Folder (⌘R), Scan All Folders (⇧⌘R), Stop Scanning (⌘.), Rename Library…, Show All
+  Libraries; plus the system Sidebar, Toolbar and Inspector commands. Menu items act on the key window through
+  `FocusedValues` and are disabled when it can't.
+
+### How it is built
+- **Presentation and logic stay apart.** `LibraryStore` and `LibraryModel` hold what the app knows (libraries, roots, scans,
+  listings) and call CratesCore; `BrowserModel` holds only what one window shows; views read them and send intents. Nothing in
+  the app writes SQL or touches the database directly.
+- **Folders come from the index**, not from the disk: `Library.folderContents(of:)` groups the files below a folder by their
+  next path component in one SQL query (a byte-range condition on `rel_path`, which SQLite answers from the unique `(root_id, rel_path)` index; `EXPLAIN QUERY PLAN` confirms it), with
+  BINARY grouping so NFC and NFD names stay distinct, as on disk). So a folder appears only if it holds indexed files; empty
+  folders and excluded ones don't show. Offline drives stay browsable.
+- **Listings are cached per index revision.** `LibraryModel` keeps each folder's listing until a scan finishes or a folder is
+  added (`revision` increases); the sidebar tree and the browser share the cache. Sidebar subfolders load when a row is
+  first expanded; roots load at once to know whether they have subfolders.
+- **Navigation history** (`NavigationHistory`) and **folder locations** (`FolderLocation`, byte-exact equality) live in
+  CratesCore so they are unit-tested; the app has no test target yet. Going to a place records it; Back and Forward move
+  through it; places on a root that was removed are dropped.
+- **Identity:** the accent colour and the library mark come from the app icon's blue (light #465FE6, dark #6E8BFF), and the
+  mark's stacked-photo glyph echoes the icon. Everything else is system: SF Pro, semantic colours, standard controls, Finder
+  file icons (`NSWorkspace`, cached per type), one SF Symbol and hue per file kind.
+- **Sandboxing:** nothing added depends on being unsandboxed. Folders arrive through the open panel or drag and drop (and are
+  bookmarked, S2); opening files and revealing them in Finder use `NSWorkspace`.
+
+### Measurements
+`ScanBenchmarkTests` (release build, 100 039 files): listing the root (7 folders) 59 ms; listing `Bulk` (100 000 files below,
+100 folders) 60 ms. Listings run off the main actor and are cached, so a folder is computed once per scan.
+
+### Not in S3 (by design)
+Thumbnails, grid view, Quick Look, tags, collections, fields, library-wide search and sorting by more than one key (S4–S7).
+The S3 folder table is a SwiftUI `Table` over one folder's direct contents; S4 replaces it with the `NSTableView` list and
+`NSCollectionView` grid over result sets, which scale to whole libraries.
+
 ## UI direction: current Apple Human Interface Guidelines
 - **Native window chrome**: the system draws it (unified toolbar, sidebar material, current macOS glass controls), so it follows
   each macOS release without imitation.
-- **Three-pane layout** like Finder/Photos: source-list sidebar · content · inspector (toggle ⌥⌘I).
+- **Three-pane layout** like Finder/Photos: source-list sidebar · content · inspector (toggle ⌃⌘I, the system shortcut).
 - **System typography and colour**: SF Pro (system font), semantic label/fill/separator colours, follows the
   system accent colour and Light/Dark appearance automatically. Tag colours use Apple's system palette
   (red, orange, yellow, green, mint, teal, cyan, blue, indigo, purple, pink, brown, gray).

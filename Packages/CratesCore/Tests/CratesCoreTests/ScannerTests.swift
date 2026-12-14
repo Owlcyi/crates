@@ -561,8 +561,7 @@ struct ScanFixture {
     }
 
     private func write(_ relativePath: String, data: Data, modified: Date?) throws {
-        let url = URL(filePath: path(relativePath))
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeFolders(for: relativePath)
         // POSIX open(2) keeps the name's bytes as given. Foundation's file APIs would store
         // non-ASCII names decomposed (NFD), so a precomposed name could not be tested.
         let fd = open(path(relativePath), O_WRONLY | O_CREAT | O_TRUNC, 0o644)
@@ -571,7 +570,19 @@ struct ScanFixture {
         let written = data.withUnsafeBytes { Foundation.write(fd, $0.baseAddress, $0.count) }
         guard written == data.count else { throw POSIXError(.EIO) }
         if let modified {
-            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path(percentEncoded: false))
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: path(relativePath))
+        }
+    }
+
+    /// Creates the folders above `relativePath` with mkdir(2), byte for byte (FileManager would
+    /// decompose non-ASCII folder names).
+    func makeFolders(for relativePath: String) throws {
+        var folder = content.path(percentEncoded: false)
+        for component in relativePath.split(separator: "/", omittingEmptySubsequences: false).dropLast() {
+            folder += (folder.hasSuffix("/") ? "" : "/") + component
+            if mkdir(folder, 0o755) != 0, errno != EEXIST {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
     }
 

@@ -10,16 +10,18 @@ An earlier prototype (Tauri + React + Rust, milestones M0–M2) lives in [`legac
 and a source of data-compatibility requirements, not the design Crates follows. Crates opens the libraries the prototype created and
 keeps their database format, so both can be used side by side until the prototype is retired at milestone S4.
 
-**Working today:** create, list, rename and open libraries; add folders and drives; scan them natively (renames and moves
-followed, drives that are unplugged kept as offline); verified backups before any database change.
-**Next:** the app shell (S3), then the file grid and thumbnails (S4), tags, search and the rest of the plan.
+**Working today:** create, list, rename and switch libraries; add folders and drives; scan them natively (renames and moves
+followed, drives that are unplugged kept as offline); verified backups before any database change; one window per library
+with a sidebar folder tree, a library overview, a sortable folder browser with back/forward, an inspector and menus.
+**Next:** the file grid, list and thumbnails (S4), then tags, search and the rest of the plan.
 
 | Milestone | Status |
 |---|---|
 | S0 Feasibility spikes | ✅ Done: [results](docs/S0-FEASIBILITY.md) |
 | S1 Core foundation (`CratesCore`, database, migrations, library list) | ✅ Done |
-| S2 Native file scanner, volumes, backups | ✅ Done, in review: [notes](docs/ARCHITECTURE.md#s2-notes-2026-12-14) |
-| S3–S11 | Planned: see [ARCHITECTURE.md §3](docs/ARCHITECTURE.md#part-3-delivery-plan) |
+| S2 Native file scanner, volumes, backups | ✅ Done: [notes](docs/ARCHITECTURE.md#s2-notes-2026-12-14) |
+| S3 App interface and navigation | ✅ Done: [notes](docs/ARCHITECTURE.md#s3-notes-2026-12-14) |
+| S4–S11 | Planned: see [ARCHITECTURE.md §3](docs/ARCHITECTURE.md#part-3-delivery-plan) |
 
 ## Repository layout
 
