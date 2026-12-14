@@ -1,6 +1,6 @@
 # Crates: Architecture
 
-Status: v0.5 (2026-12-14) · **Native macOS app** · S0–S3 complete
+Status: v0.6 (2026-12-14) · **Native macOS app for tag-based file discovery** · S0–S3 complete · [tag-first product direction and roadmap](#product-direction-tag-first-discovery-approved-2026-12-14) approved
 Stack: Swift 6 · SwiftUI + AppKit · Swift Concurrency · GRDB on SQLite (FTS5). Planned: QuickLookThumbnailing, FSEvents.
 
 This is the single architecture reference for Crates. Related documents:
@@ -106,7 +106,9 @@ which can search again or remove entries. It never touches files on disk.
 
 Part 2 is the target design. What exists today is the storage layer, the library registry, backups, volumes, the scanner
 (S1–S2) and the app shell (S3): sections 2.2–2.6, 2.9 and 2.10 mark what is implemented, and the S2 and S3 notes describe it.
-Everything not marked as implemented is planned, with the milestone that delivers it.
+Everything not marked as implemented is planned. The product is **tag-first** (see
+[Product direction](#product-direction-tag-first-discovery-approved-2026-12-14)); where an older passage below puts folders
+or milestone numbers differently, that section and its roadmap take precedence.
 
 ### 2.1 Guiding principles
 1. **Originals are sacred.** The core opens user files read-only. Only the planned `FileOps` module (S9) will be able to
@@ -116,7 +118,11 @@ Everything not marked as implemented is planned, with the milestone that deliver
 3. **CratesCore owns the data; the app owns pixels.** Indexing, querying, thumbnailing and file operations live in the
    `CratesCore` package, which has no UI dependencies and is tested on its own. Views ask for ID lists and small models.
 4. **One query engine.** Search bar, filter UI and smart collections all compile to the same `Query` AST, which compiles to SQL.
-5. **One schema, two apps (until S4).** The Swift app and the legacy Tauri app read and write the same `library.db` format.
+5. **One schema, two apps (until a v3 migration).** The Swift app and the legacy Tauri app read and write the same
+   `library.db` format; Crates always opens legacy databases.
+6. **Tags first, folders second.** Files are found through tags, independently of where they are stored. A file can have any
+   number of tags; tags form a hierarchy; folders are sources of files and a secondary way to browse.
+7. **Visual discovery.** Results are shown as thumbnails first; the physical location is always available, never required.
 
 ### 2.2 Project layout
 What exists now (S3):
@@ -148,7 +154,7 @@ Crates/
 ├─ Resources/                     AppIcon.svg (master icon)
 ├─ Tools/legacy-check/            Rust tool: builds legacy fixtures, reads Swift-written data back, compares scanners
 ├─ docs/                          ARCHITECTURE.md (this file), RECOVERY.md, S0-FEASIBILITY.md
-└─ legacy/tauri/                  Tauri reference app, retired after S4
+└─ legacy/tauri/                  Tauri reference app, frozen after S4 and kept for reference
 ```
 Planned additions, created with their milestone (empty placeholder folders are not committed):
 `CratesCore/Query/` (S6: AST, parser, SQL compiler, result sets), `CratesCore/Tags/` (S5: `TagGraph`, closure maintenance),
@@ -193,7 +199,7 @@ is `dev.filelibrary.crates` (S2), and the folder is named explicitly in code rat
 ### 2.4 Schema
 The schema is the append-only migration files in `CratesCore/Storage/Migrations/` (`app-NNNN.sql`, `library-NNNN.sql`;
 `user_version` = number applied). They are byte-for-byte the legacy app's migrations, and a parity test keeps them identical
-until the legacy app retires (S4); after that they evolve with Crates. S0 and S1 verified that Crates opens legacy databases
+until a v3 migration is needed (D2–D3); after that they evolve with Crates. S0 and S1 verified that Crates opens legacy databases
 unchanged and that the legacy core reads Crates-written ones. GRDB's own `DatabaseMigrator` is **not** used, because it keeps a
 separate bookkeeping table; the `user_version` runner is.
 The SQL below is an abridged design summary (some columns, defaults and index names differ); the `.sql` files are authoritative.
@@ -338,7 +344,8 @@ External drives:
   then offers to apply the same path change to its siblings.
 
 ### 2.7 Search and smart collections
-*Planned (S6–S7). Today the schema's `fts_names` table is kept up to date by the scanner.*
+*Planned (S6–S7). Today the schema's `fts_names` table is kept up to date by the scanner. The measured compilation strategy,
+default semantics and revised targets are in [Search architecture](#search-architecture); they refine this section.*
 
 **Query AST** (Swift `indirect enum Query: Codable`, stored as versioned JSON in `collections.query`):
 ```
@@ -389,14 +396,15 @@ and plain text or Markdown rendered natively.
 *Today (S3): one window per library with a sidebar (library switcher, overview, lazy folder tree), a library overview, a
 folder browser (SwiftUI `Table` of subfolders and files, sortable, filtered by the toolbar search field), an inspector, a
 library picker, and menus; see the S3 notes. The grid, `NSTableView` list, thumbnails and tag tree below are the target
-design (S4–S5); S4 replaces the S3 table with the result-set list.*
+design (S4–S5); S4 replaces the S3 table with the reusable [results component](#results-component-s4-requirement). The tag-first sidebar and the tagging workflow are
+described in [Experience](#experience).*
 
 - **Window:** `NavigationSplitView` (sidebar, content, `.inspector`), unified toolbar, `.searchable` with tokens, commands and menus.
 - **Grid:** `NSCollectionView` in `NSViewRepresentable` with a custom O(1) layout (uniform grid; justified rows from stored aspect ratios).
   Cells are AppKit with layer-backed images, never `NSHostingView` per cell. S0: 0 dropped frames at 100k and 1M items, p95
   main-thread work 1–2 ms per frame, against 6–9 ms for SwiftUI `LazyVGrid`.
 - **List:** view-based `NSTableView` with sortable columns over the same result set.
-- **Sidebar tag tree:** `NSOutlineView` (drag-to-nest; a tag with several parents appears under each). Tag entry: `NSTokenField`.
+- **Sidebar tag tree:** `NSOutlineView` (drag a tag onto another to move it there: one parent per tag, D5). Tag entry: `NSTokenField`.
 - **Inspector:** SwiftUI forms for fields (multi-edit shows "Mixed"); every edit goes through `UndoManager`.
 - Drag files out to Finder and other apps, and drop in to add roots. Quick Look on Space. Keyboard-first navigation.
 
@@ -427,6 +435,8 @@ CoreServices (FSEvents), CryptoKit. System SQLite (3.54 on macOS 27; ≥ 3.43 ne
 | M2 Grid | QuickLook thumbnails, cache + eviction, virtualised grid and list, inspector | ~38 ms per render, 0.4 ms per cached read |
 
 ### 3.2 Native milestones
+*S0–S3 are done. From S4 on, the approved tag-first [revised roadmap](#revised-roadmap-d10) (S4–S12) applies; the original
+S4–S11 plan (folder-first, M2–M9 parity) is superseded and stays in git history.*
 
 | # | Milestone | Scope | Done when |
 |---|---|---|---|
@@ -434,24 +444,17 @@ CoreServices (FSEvents), CryptoKit. System SQLite (3.54 on macOS 27; ≥ 3.43 ne
 | **S1** ✅ | Core foundation | `CratesCore` package, GRDB pool, `.sql` migrations + parity test, `LibraryRegistry`, models, ported tests (CI not set up yet) | Swift opens, creates and lists libraries that the Tauri app can also open |
 | **S2** ✅ | Volumes, scanner, relink, backups | Volume identity, bookmarks, getattrlistbulk walker, byte-exact paths, change detection, relink planner, verified backups, benchmarks | Parity: identical rows to Rust on generated fixtures; benchmarks recorded (see S2 notes) |
 | **S3** ✅ | App shell and navigation | NavigationSplitView, sidebar with library switcher and folder tree, overview, folder browser, inspector, library picker, menus, back/forward | One window to create a library, add folders, watch them scan and browse what was indexed (see S3 notes) |
-| S4 | Grid, list, thumbnails = **M2 parity** | Result sets, NSCollectionView grid, NSTableView list, ThumbnailService, inspector basics, Space Quick Look, drag out | Smooth at 100k; offline drives show cached thumbnails → **Tauri app frozen and archived** |
-| S5 | Tags (M3) | Tag CRUD, colours, aliases, closure, NSOutlineView tree, token-field tagging, drag-to-tag, undo | Searching a parent tag returns descendants' files |
-| S6 | Search (M4) | AST, parser, compiler, FTS5, search tokens, sort modes, live observation | < 50 ms on 250k files |
-| S7 | Fields and collections (M5) | Field defs and values, manual and smart collections, rule builder, justified layout | Saved search ↔ smart collection round-trips |
-| S8 | Previews (M6) | QLPreviewView, PDFKit, AVKit, text | Every type previews or falls back to Quick Look |
-| S9 | Robustness (M7) | FSEvents resume, mount monitor, relink UI, backup retention and restore UI, FileOps + undo | Unplug/replug keeps tags; files moved while closed relink without a full rescan |
-| S10 | Content search (M8) | Text extraction, `fts_content`, duplicate finder | Find a PDF by a sentence inside it |
-| S11 | Interop (M9) | XMP/JSON sidecars, portable libraries, Core Spotlight, App Intents | Tags round-trip into Lightroom via XMP |
 
 ### 3.3 Rules while both apps exist
 - Each milestone starts only after the previous one has been reviewed.
-- The schema is the contract: migrations stay append-only and identical in both apps until S4.
+- The schema is the contract: migrations stay append-only and identical in both apps until a v3 migration is needed (see D2–D3).
 - Parity is checked by tests: fixture folders are scanned by both implementations and the rows compared
   (`Tools/legacy-check/compare-scans.sh`).
 - Behaviour of the legacy app that Crates keeps is covered by Swift tests; deliberate differences are documented (see the S2 notes).
 - `library.db` and `app.db` are backed up before the Swift app first writes to them (implemented in S2). The thumbnail cache
   will be regenerated (new generator version).
-- After S4 the Tauri app is tagged and removed from `main`; its history stays in git.
+- After S4 the Tauri app is frozen: no further changes, but it is preserved in `legacy/tauri/` on `main` as a reference.
+  Its database format stays readable by it until a v3 migration is needed (D3).
 - S0 spike code is archived at the local tag `s0-spikes` (not published) and is not part of `main`.
 
 ---
@@ -557,7 +560,7 @@ Cancellation flows from the caller's task into the stream (its `onTermination` c
 Kept on purpose because a shared database needs them: byte-exact names, inclusion rules, column meanings (ms timestamps,
 0 for pre-1970 mtimes, inode as `fs_file_id`, size 0 for packages), the relink cascade with unique matches only, volume
 anchoring. The one row difference with both apps scanning the same root is a `$RECYCLE.BIN` file, which the legacy app keeps `ok`
-and Crates marks `missing`; it ends when the legacy app is retired (S4).
+and Crates marks `missing`; it stops mattering once the legacy app is frozen (S4) and no longer used to scan.
 
 ### Measurements (Apple silicon, internal SSD, release builds)
 `Tools/legacy-check/compare-scans.sh` on generated content (`make_scan_content.py`, 100 000 bulk files + 40 edge cases, 550 MB):
@@ -632,6 +635,319 @@ SQLite itself (Apple's system build vs the bundled build in rusqlite).
 Thumbnails, grid view, Quick Look, tags, collections, fields, library-wide search and sorting by more than one key (S4–S7).
 The S3 folder table is a SwiftUI `Table` over one folder's direct contents; S4 replaces it with the `NSTableView` list and
 `NSCollectionView` grid over result sets, which scale to whole libraries.
+
+## Product direction: tag-first discovery (approved 2026-12-14)
+*Status: approved 2026-12-14, with the amendments recorded in [Decisions](#decisions-approved-2026-12-14) (D3, D5, D7) and the
+[backup and undo policy](#backup-and-undo-policy). Nothing in this section is implemented yet: the tag system starts in S5,
+after S4.*
+
+### What Crates is
+Crates is a native macOS app for **organising and discovering files through tags**. The workflow it is built around:
+1. Add existing folders and drives to a library.
+2. Crates indexes the files where they are, never moving or modifying them.
+3. Assign descriptive tags to files, one at a time or in bulk.
+4. Organise tags into hierarchies (a tag can have parents; searching a parent finds its descendants' files).
+5. Search by picking or typing tags, combined with AND, OR and NOT, and with file type and other metadata.
+6. See the matching files visually, as a thumbnail grid or a list.
+7. Preview, inspect and open the results.
+
+The user never needs to remember where a file is stored. **Folders are sources of files and a secondary way to browse**; the
+S3 folder browser stays, but it is no longer the centre of the app. Eagle and TagStudio are workflow references only: nothing
+of their code, assets or branding is used.
+
+### What the code has today (verified 2026-12-14)
+- **Files:** one row per file in `files`, keyed by `id INTEGER PRIMARY KEY`, unique per library across all roots. A file's
+  location is `(root_id, rel_path)`, unique, with `rel_path` stored byte-exact. Roots can't overlap (`Library.addRoot`
+  refuses a folder inside or around another root on the same volume), so a physical file has exactly one row.
+- **Identity survives change:** the scanner never deletes rows. Renamed and moved files are relinked and keep their `id`
+  (S2); vanished files are marked `missing`, unplugged drives `offline`. So anything attached to `files.id` (tags, fields,
+  collection membership) survives renames, moves within a volume and unplugging. Rows are deleted only when a root is
+  removed (`ON DELETE CASCADE`; Crates has no root removal yet, the legacy app does). A move **to another drive** currently
+  produces a new row and leaves the tags on the old, missing one: hash-based relinking (cascade step 2, §2.6) fixes that.
+- **Tags already exist in the schema** (`library-0001.sql`, shared with the legacy app): `tags` (name, short name, colour,
+  icon, category and hidden flags, disambiguation parent, sort order), `tag_aliases`, `tag_edges` (parent → child, a DAG:
+  several parents allowed, self-edges rejected by a `CHECK`), `tag_closure` (every ancestor/descendant pair **including a
+  `(tag, tag, 0)` self row**), and `file_tags` (many-to-many, primary key `(file_id, tag_id)`, index `(tag_id, file_id)`).
+  Foreign keys are enforced in both apps, so deleting a file row or a tag removes its assignments.
+- **Nothing in Crates reads or writes tags yet**, apart from the registry's tag count per library. The legacy app only reads
+  them: a tag source that includes descendants through `tag_closure`, an "untagged" source, and per-file tag ids. Its UI has no
+  way to create or assign tags. The test fixture has two tags (`Holiday` ⊃ `Beach`) and three assignments.
+- **Schema version:** both apps are at `library.db` v2 and `app.db` v1. Each refuses a database newer than it knows, and
+  `SchemaParityTests` keeps Crates' migration scripts identical to the legacy ones. A Crates migration to v3 would therefore
+  stop the legacy app from opening that library.
+- **App:** `FileItem` (CratesCore) and the S3 inspector have no tags. The inspector is a grouped `Form` with one section per
+  subject, so a "Tags" section slots in for one file and for a multiple selection.
+
+
+### Tag data model
+**The existing v2 tables are sufficient. Tags need no migration** (D2). The rules below are enforced by one write path in
+CratesCore, `TagStore`, inside write transactions; the legacy app never writes tags (its code has no insert into any tag
+table outside a test), so there is no second writer to bypass them.
+
+| Rule | How |
+|---|---|
+| Stable identity | `tags.id` never changes; renaming edits `name` only. Undo re-inserts deleted rows with their old ids. |
+| Valid names | Stored in NFC. Trimmed; runs of white space collapsed to one space; non-empty; at most 120 Unicode scalars; no control characters, newlines, zero-width spaces, byte-order marks or bidirectional controls (ZWJ and ZWNJ stay allowed, for emoji and scripts that need them). |
+| Unique names (D4) | No two tags with the same **name key**, unless their `disambig_parent_id` differs ("Mercury (Planets)" and "Mercury (Elements)"). Name key = NFC of the name after locale-independent full Unicode case folding and width folding; diacritics are kept, so "Café" and "Cafe" are different tags. Aliases share the namespace. See [Tag-name tests](#tag-name-tests-d4). |
+| One parent (D5) | A tag has at most one parent. Nesting a tag moves it: its old edge is removed and the new one added in one transaction. Several parents in existing data are read and kept (see [Single-parent hierarchy](#single-parent-hierarchy-d5)). |
+| No cycles | Moving `c` under `p` is refused when `tag_closure` already holds `(c, p)` (p is c itself or one of its descendants); self-edges are also refused by the schema. |
+| Closure is exact | Every tag has its self row; `tag_closure` equals the transitive closure of `tag_edges`, `depth` = path length. A move deletes the rows linking `c`'s subtree to its old ancestors and inserts (new ancestors × subtree). Same transaction as the edge change. |
+| Implied parents (D8) | Tagging a file `Beach` does not also store `Holiday`: the closure makes `Holiday` searches find it. The inspector shows implied parents dimmed. |
+| Deleting a tag (D7) | Confirmed, one transaction. The tag's own assignments are removed (never moved to another tag); children move to its parent or become top-level, keeping their assignments; exact undo. See [Deleting a tag](#deleting-a-tag-d7). |
+| Merging | Assignments, children and aliases move to the surviving tag; the merged tag's name becomes an alias. Exactly undoable, like deletion. |
+| Colours | Legacy palette tokens (`blue`, …), shown with the system colours. |
+
+`TagGraph` holds an in-memory snapshot of all tags, aliases, edges and closure (a few thousand rows): it serves the sidebar
+tree, autocomplete (names and aliases, with paths such as "Animals › Cat") and validation, and is reloaded after each write.
+Autocomplete matches diacritic-insensitively ("cafe" suggests "Café") even though uniqueness is diacritic-sensitive.
+Assignments are written in batches (`INSERT OR IGNORE` / `DELETE` of `(file_id, tag_id)` pairs), one transaction per action.
+
+Deferred to a later migration (v3, when the legacy app no longer needs to open libraries): a stored `tags.name_key` with a
+unique index as a database-level safety net, a unique index on `tag_edges(child_id)` for D5, and `tags.uuid` for stable
+identity in exports and sidecars (D2). SQLite reuses the highest rowid after a deletion (`INTEGER PRIMARY KEY` without
+`AUTOINCREMENT`), which is harmless inside one library but is why exported files must not rely on `tags.id`.
+
+#### Single-parent hierarchy (D5)
+The schema was designed for several parents: `tag_edges` has the primary key `(parent_id, child_id)` and nothing stops a tag
+having two rows as a child. Choosing one parent for the first version has these implications, and needs **no schema or data
+change**:
+- **Enforced in `TagStore`, not by the database.** "Nest under" is a move, never an extra edge. Until v3 a unique index on
+  `tag_edges(child_id)` can't be added: it would be a migration, and the legacy app refuses newer schemas (D2–D3).
+- **Existing data is left as it is.** No current writer creates a second parent (the legacy app writes no tags; Crates will
+  only move), so multi-parent tags can only come from a hand-edited or imported database. Crates opens such a library
+  unchanged: the closure stays valid (it is defined for a DAG), searches still include descendants through every parent,
+  and the sidebar shows the tag once, under its first parent by sort order, marked "also under …". Crates never removes an
+  edge on its own; the user can pick one parent in the Tag Manager, an ordinary undoable edit. Before a v3 unique index,
+  the migration must find such tags and stop with an explanation rather than choose for the user.
+- **Simpler maintenance and UI.** Each tag has one path ("Animals › Cat"), so the closure is a tree, a move rewrites one
+  subtree, and the sidebar, autocomplete paths and breadcrumbs need no duplicate rows. Deletion has a single parent to hand
+  children to.
+- **Reversible.** Allowing several parents later is a rule change in `TagStore` and the UI, with no migration, as long as the
+  v3 index on `child_id` hasn't been added by then.
+
+#### Deleting a tag (D7)
+Deleting a tag removes that tag and only that tag. Example, with Nature as a top-level tag:
+
+```
+Before                      After deleting Nature
+Nature                      Mountains   (top level, its files unchanged)
+├─ Mountains                Forests     (top level, its files unchanged)
+└─ Forests
+```
+
+- **The tag's own assignments are removed, never transferred.** Files tagged *Nature* lose that tag and keep all their other
+  tags. They are not re-tagged with the parent or any other tag.
+- **Children and their subtrees stay intact**, with every assignment they have. If the deleted tag has a parent, the children
+  move to that parent (*Earth ›* Nature › Mountains becomes *Earth ›* Mountains); if not, they become top-level tags. Under the
+  single-parent rule (D5) this can't create a second parent or a cycle. In legacy data where a child also has another parent,
+  it just loses the edge to the deleted tag; where the deleted tag itself has several parents, the children go to the one the
+  sidebar shows it under.
+- **Consequence, shown before confirming:** a file tagged only *Nature*, under a parent *Earth*, was found by an *Earth*
+  search through the hierarchy; after the deletion it isn't. Files tagged with a child (*Mountains*) still are.
+- **Confirmation** names what happens: "Delete "Nature"? Its 2 subtags, Mountains and Forests, become top-level tags and keep
+  their files. 1 240 files will lose the tag "Nature"; 85 of them will have no tags left." (With a parent: "…move to
+  "Earth"…".) Delete is never the default button.
+- **One transaction:** removing the assignments, aliases and edges, re-attaching the children, rewriting the closure of their
+  subtrees and deleting the tag row happen in a single write transaction: all or nothing.
+- **Exact undo:** in the same transaction, before changing anything, `TagStore` captures the tag row (id, name, short name,
+  colour, icon, flags, disambiguation parent, sort order, `created_at`), its aliases, its parent edge, its children's ids and
+  the edges they had, its `file_tags` rows with their `added_at`, and the ids of tags whose `disambig_parent_id` pointed to it
+  (the schema sets those to NULL). Undo, in one transaction, re-inserts the tag with its old id, restores its aliases, its
+  parent edge and its children under it (removing the edges the deletion added), rebuilds the closure of the affected
+  subtree, restores every assignment with its original `added_at`, and restores the disambiguation pointers. Every tag table
+  ends byte-for-byte equal to its state before the deletion; the S5 tests compare them.
+- **Disambiguation:** if deleting a tag would leave two tags it disambiguated with the same name key, the deletion re-points
+  them to the deleted tag's parent when that keeps names unique, and is otherwise refused with an explanation.
+
+#### Tag-name tests (D4)
+D4 is approved subject to these tests passing in S5, before any tag UI ships. Each pins one behaviour:
+
+| Case | Example | Expected |
+|---|---|---|
+| Canonical equivalence | "Café" in NFC vs NFD (`e` + U+0301) | Same tag; stored NFC |
+| Case | "Beach" vs "beach" vs "BEACH" | Same tag |
+| Full case folding | "Straße" vs "STRASSE" vs "strasse" | Same tag (ß folds to ss) |
+| Locale independence | "Istanbul" vs "İstanbul" vs "ıstanbul", on Turkish and English locales | "Istanbul" = "istanbul"; "İstanbul" (U+0130) and "ıstanbul" (U+0131) are distinct tags; identical on every locale |
+| Width | "ＡＢＣ" vs "ABC"; "ｶﾒﾗ" vs "カメラ" | Same tag |
+| Other compatibility forms | "ﬁle" vs "file"; "x²" vs "x2" | Different tags (only width is folded) |
+| Diacritics | "Café" vs "Cafe"; "Résumé" vs "Resume" | Different tags; autocomplete suggests both |
+| White space | " Beach ", "Beach  Day" vs "Beach Day" | Trimmed; inner runs collapsed; same tag |
+| Invisible characters | "Ca\u{200B}t", "\u{FEFF}Cat", "Cat\u{202E}" | Refused as invalid |
+| Emoji | "👩‍💻" (ZWJ sequence), "🏳️‍🌈" | Accepted, counted in scalars toward the 120 limit |
+| Length | 120 and 121 scalars, measured after NFC | Accepted / refused |
+| Alias = another tag's name | alias "Seaside" when tag "Seaside" exists | Refused, naming the other tag |
+| Alias = another tag's alias, after folding | "SEASIDE" vs alias "seaside" | Refused |
+| Alias = own name | "Beach" on "Beach" | Ignored (no row) |
+| Rename onto an alias | rename "Shore" to "Seaside", an alias of "Beach" | Refused; offers Merge into "Beach" |
+| Disambiguated duplicates | "Mercury" under Planets and under Elements | Allowed; a third "Mercury" under Planets refused |
+| Merge with overlapping aliases | both tags have alias "sea" | Survivor keeps one; undo restores both exactly |
+| Existing duplicates in a database | fixture with "Beach" and "beach" | Both opened and shown; new collisions refused; renaming either offers Merge |
+
+### Search architecture
+One `Query` AST (§2.7) serves the search field, the sidebar, filters and smart collections. Tag terms are
+`Tag(id, includeDescendants: true)` by default (D6), so selecting a parent finds its descendants' files; an "exact tag" option
+turns that off. Terms combine with `All` (AND, the default), `Any` (OR) and `Not`, and with metadata predicates: kind,
+extension, location (root or folder), status, size, dates, name text (`fts_names`), later dimensions, duration, rating and
+fields. The compiler emits parameterised SQL and returns the **full ordered list of matching file ids** (a result set); the
+grid and list fetch row details by id for the visible range only.
+
+Measured on a scratch database built from the real migration scripts (SQLite 3.54, Apple silicon, 250 000 files, 2 220 tags
+in a 3-level DAG, 1.12 M assignments, 10 % untagged), full ordered id lists:
+
+| Query | Matches | Time |
+|---|---|---|
+| One file's tags (inspector) | 5 | 0.04 ms |
+| AND of three leaf tags | 0 | 2.7 ms |
+| Broad tag (152 k files) AND narrow tag, via `GROUP BY … HAVING COUNT(DISTINCT term)` | 7 740 | 50 ms |
+| Same, via one `IN (closure join)` per term | 7 740 | 65 ms |
+| Broad tag AND kind = image AND size > 5 MB | 8 516 | 61 ms |
+| Broad tag OR another | 157 536 | 81 ms |
+| Broad tag NOT another | 144 672 | 91 ms |
+| OR of 10 top-level tags (90 % of the library) | 224 986 | 214 ms |
+| Untagged: `NOT EXISTS` / `NOT IN` / `EXCEPT` | 25 000 | 408 / 185 / 50 ms |
+| Whole library sorted by date: index walk / sorter (`ORDER BY mtime+0`) | 250 000 | 163 / 46 ms |
+| Files per tag, direct (`GROUP BY tag_id`) / including descendants, all tags | 1 954 / 2 174 tags | 21 / 490 ms |
+| Bulk: tag 10 000 files, then untag them | | 37 ms |
+
+Conclusions that shape the compiler:
+- Typical tag searches (a few tags, with filters) take 3–92 ms on the **existing indexes**. No new index is needed for tags.
+- **Sorting:** large result sets must be sorted by SQLite's sorter, not by walking `files_by_mtime` (3.5× faster at 250 k).
+  A covering `(status, mtime, id)` index was tested and not chosen by the planner. Name sorting uses `files_by_name`.
+- **Untagged** compiles to `EXCEPT`, never `NOT EXISTS`.
+- **Sidebar counts** use direct counts (21 ms for all tags), and descendant-inclusive counts only for the tags on screen
+  (≤ 44 ms each for the broadest), cached per index revision.
+- **Upgrade path, only if real libraries need it (D9):** an in-memory `TagIndex` of posting lists. Loading all 1.12 M
+  assignments took 30–37 ms in SQL, and a 10-way OR + AND + NOT over 250 k-file bitsets took 6–7 µs in Swift, so broad
+  queries and all counts would become effectively instant. The database stays the source of truth.
+- **Initial performance targets (D11)** at 250 k files: typical queries < 100 ms, broad ORs over most of the library
+  < 250 ms, inspector and autocomplete < 16 ms. They replace the earlier blanket "< 50 ms", come from synthetic data, and are
+  revisited in S6 and S11 against generated libraries shaped like real ones.
+
+### Experience
+- **Sidebar (D1):** *Library* (All Files, Untagged, Recently Added, Missing & Offline) · *Tags* (the hierarchy, with
+  counts; drag files onto a tag to assign it, drag a tag onto another to move it there) · *Collections* (S7) · *Locations*
+  (the S3 folder tree, now opening the same grid). A new window opens **All Files** as a grid. The S3 overview moves behind
+  the library switcher (Library ▸ Overview).
+- **Search field:** typing suggests tags (with aliases and paths) and kinds as tokens; Return adds the token. A filter bar
+  under the toolbar shows the active terms, an **All / Any** switch, and per-token Exclude. Power users can type the text
+  syntax (`#cat -#archived kind:image`).
+- **Assigning tags:** the inspector's *Tags* section is a token field with autocomplete; a name that doesn't exist offers
+  "Create tag". With several files selected it shows tags on all of them normally and tags on some of them dimmed with a
+  count ("3 of 7"); one click applies to all or removes from all. ⌘T opens a "Tag Selection" popover for bulk tagging from
+  the keyboard; dragging a selection onto a sidebar tag does the same. Everything is undoable.
+- **Managing tags:** a Tag Manager window lists the whole hierarchy with counts for rename, merge, move, colour, aliases and
+  delete, and for restructuring many tags at once. Simple edits are also in the sidebar's context menu.
+- **Results:** the grid is the default view; list view for columns. Space opens Quick Look; double-click opens the file;
+  "Show in Finder" and the inspector's path keep the physical location one step away, never in the way.
+
+### Results component (S4 requirement)
+S4 builds **one reusable results component**, used for every list of files the app shows: folder contents first, then tag
+searches (S5–S6), filtered results and collections (S7). The grid, the list and the thumbnail system know nothing about
+folders, tags or navigation; they display a result set and report selection and actions back.
+
+```
+ResultSource ──► ResultSet ──► ResultsController ──► Grid (NSCollectionView) / List (NSTableView)
+(folder, All Files,   (ordered file ids,   (pages of row details,       ThumbnailService (by file id)
+ untagged, tag query,  revision, count)     selection, scroll anchor)
+ collection, any Query)
+```
+
+- **`ResultSource`** (CratesCore): a value describing what to show plus its sort, e.g. `.folder(location)`, `.allFiles`,
+  `.untagged`, `.missing`, later `.query(Query)` and `.collection(id)`. S4 implements folder, All Files, Untagged and
+  Missing & Offline; S5–S7 add cases without touching the views. A fixed list of file ids (`.files([Int64])`) is also a
+  source, for selections and drag-and-drop.
+- **`ResultSet`**: the full ordered list of matching `files.id` for one source, sort and index revision (250 k ids ≈ 2 MB,
+  46 ms to compute, measured), with its count. It is computed off the main actor, cancelled when superseded, and replaced
+  when the index revision changes (scan, tag edit).
+- **Incremental loading:** row details (name, kind, size, dates, status, thumbnail key) are fetched by id in pages for the
+  visible range plus a margin, and cached in a bounded LRU; scrolling fast never fetches more than the pages it passes. If
+  computing the id list ever becomes the bottleneck (S11), the same interface can return the first page before the rest.
+- **Identity by file id:** selection, the inspector subject, Quick Look and drag out work on file ids, so they survive
+  re-sorting, live updates and switching between grid and list.
+- **`ThumbnailService`** is keyed by file id plus size and modification time, not by path or folder, so the same thumbnail
+  serves every view that shows the file, including offline ones.
+- **Folders around the component, not in it:** the folder browser shows the path bar and subfolders, and feeds the folder's
+  files to the results component as a `.folder` source. Opening a subfolder changes the source; the component doesn't know
+  it happened.
+
+### Revised roadmap (D10)
+Approved; replaces the original S4–S11 in §3.2.
+
+| # | Milestone | Scope | Done when |
+|---|---|---|---|
+| **S4** | Visual results | The reusable [results component](#results-component-s4-requirement): `ResultSource` (folder, All Files, Untagged, Missing & Offline; fixed id lists) → `ResultSet` of file ids → paged row loading; `NSCollectionView` grid; `NSTableView` list; `ThumbnailService` (Quick Look thumbnails, memory + disk cache); Quick Look on Space; inspector preview; drag out; sidebar restructured into Library and Locations, both opening the grid. Afterwards the legacy app is frozen (D3) | All Files at 250 k scrolls smoothly; offline files show cached thumbnails; the grid and list contain no folder- or tag-specific code |
+| **S5** | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
+| **S6** | Tag search and filters | Full `Query` AST, compiler, text syntax parser; search tokens; All/Any/Exclude; kind, extension, location, status, size, date and name filters; live results (GRDB `ValueObservation`); query benchmarks in the test suite | The D11 targets hold at 250 k files |
+| **S7** | Collections and saved searches | Manual collections (ordered, nested); smart collections = saved `Query`; sidebar Collections section | A search saved as a smart collection round-trips exactly |
+| **S8** | Metadata and advanced filtering | Background metadata jobs (dimensions, duration, pages); rating and note; custom fields; rule-builder UI over the same AST; richer previews (PDFKit, AVKit, text) | Every filter in the rule builder is indexable and < 100 ms |
+| **S9** | Duplicates and content identity | Background `quick_hash` / `full_hash`; duplicate finder (review only); hash-based relinking (cascade step 2), so tags follow files across drives | A file copied to another drive and deleted from the first keeps its tags after a rescan |
+| **S10** | File operations | `FileOps`: rename, move, trash, all confirmed, journaled in `file_op_log`, undoable; root removal with a tag-loss warning; manual relink UI (Locate file / Locate root) | Every operation undoes cleanly; no operation without confirmation |
+| **S11** | Live updates and performance | FSEvents with resume, mount monitor; `TagIndex` if S6 measurements on real libraries call for it; 1 M-file testing; memory budget | Changes made in Finder appear without a manual scan; 1 M files stay responsive |
+| **S12** | Polish and distribution | Onboarding, accessibility audit, localisation readiness, notarised DMG; sandboxed build evaluated for the Mac App Store (security-scoped bookmarks, see S3 review notes) | A notarised build installs and runs on a clean Mac |
+| Later | Interop and content | Content search (`fts_content`), XMP/JSON sidecars (needs `tags.uuid`), portable libraries, Spotlight and App Intents | |
+
+Dependencies and grouping:
+- **S4 before S5:** tagging needs something to select from. Tags in a folder table would be rebuilt when the grid arrives, so
+  the result-set grid comes first, driven by a `ResultSource` so that S5's tag sources plug straight in.
+- **Management, hierarchy and assignment together (S5):** the closure, the sidebar tree and assignment are tested against each
+  other (a parent's results depend on all three); split, each half would ship without a way to verify it.
+- **Search after tags (S6):** the AST and compiler are designed against real tag data; S5 already covers the single-tag
+  search users need first.
+- **Collections after search (S7):** a smart collection is a saved query.
+- **Duplicates before file operations (S9 → S10):** hashing makes tags survive cross-drive moves, and the duplicate finder's
+  "remove" action needs `FileOps`.
+- **Live updates late (S11):** the app works with manual scans meanwhile; FSEvents changes no data model.
+
+### Database, compatibility and recovery
+- **No migration through S6** (D2): everything above fits the v2 schema. The legacy app keeps opening Crates libraries and
+  sees Crates' tags (it reads the same tables).
+- **When a migration comes** (v3: `tags.name_key`, `tags.uuid`, the `tag_edges(child_id)` index, anything S7+ needs): it is
+  a new append-only script, `SchemaParityTests` is retired then, and the verified backup-before-migrating step (S2) protects
+  the file. Crates keeps opening v1 and v2 libraries forever, upgrading them in place.
+- **Tags are the most valuable data in a library**: files can be re-indexed by scanning, tags can't be recreated. No
+  automatic process (scanning, relinking) ever removes an assignment: missing and offline files keep their tags.
+
+#### Backup and undo policy
+Approved 2026-12-14:
+- Tag assignment/removal uses transactions and undo.
+- Tag rename and merge use transactions and undo.
+- Tag deletion requires confirmation and exact undo.
+- Schema migrations require a verified backup.
+- Do not make full database backups before every ordinary tagging action.
+
+In practice: every tag change is one SQLite write transaction (all or nothing, so a crash never leaves half an edit) and
+registers its exact inverse with the window's undo manager. The existing S2 machinery already makes a verified backup before
+a migration and before Crates first writes to a legacy library; it stays as it is, and tag operations add no backups of their
+own.
+
+### Decisions (approved 2026-12-14)
+| # | Decision | Outcome |
+|---|---|---|
+| D1 | Information architecture | **Approved:** Library / Tags / Collections / Locations sidebar; All Files grid as the default view; overview moved behind the library switcher |
+| D2 | Schema | **Approved:** tags and search on the existing v2 schema with no migration; v3 (`name_key` unique index, `tags.uuid`, `tag_edges(child_id)` index) deferred |
+| D3 | Legacy app | **Approved, amended:** frozen after S4 (no further changes) but **preserved** in `legacy/tauri/` on `main`; Crates libraries stay openable by it until a v3 migration is needed |
+| D4 | Tag names | **Approved, subject to the [tag-name tests](#tag-name-tests-d4)** (normalisation and alias collisions): unique by name key (case- and width-insensitive, diacritic-sensitive) per disambiguation parent; aliases share the namespace |
+| D5 | Hierarchy | **Single parent** for the first version, enforced by `TagStore` with no schema or data change; [implications](#single-parent-hierarchy-d5) |
+| D6 | Search semantics | **Approved:** parent tags include descendants by default; several tags combine with AND by default; per-term Exclude; "exact tag" as an option |
+| D7 | Deleting a tag | **Refined (clarified 2026-12-14):** confirmed and transactional; files lose only the deleted tag, which is never transferred; children move to its parent or become top-level, with their assignments intact; [exact undo](#deleting-a-tag-d7) of ids, relationships, assignments and dates |
+| D8 | Implied tags | **Approved:** parents are implied by the hierarchy, never stored on files |
+| D9 | Search engine | **Approved:** SQL first, as measured; in-memory `TagIndex` only if real libraries need it |
+| D10 | Roadmap | **Approved with the revised order:** S4 visual results, S5 tags, S6 search, S7 collections, S8 metadata, S9 duplicates, S10 file operations, S11 live updates, S12 polish and distribution |
+| D11 | Performance targets | **Approved as initial targets:** < 100 ms typical, < 250 ms broad ORs, < 16 ms inspector and autocomplete, at 250 k files |
+
+### Open points
+To settle before or during S5; none blocks S4.
+- **Undo lasts for the session.** The undo manager is per window and in memory, so exact undo is available until the window
+  or library closes, not after relaunch. A persistent "Recently Deleted Tags" would need a new table, so a migration (v3).
+- **Rules are app-enforced until v3.** Name uniqueness and a single parent have no database constraint while the legacy app
+  must open libraries. A database edited by hand or by another tool can break them; Crates reads such data without changing
+  it (see D4 and D5), but cannot prevent it.
+- **Saved searches that name a deleted tag (S7).** A smart collection holds tag ids; when the tag is deleted the term must
+  become "missing tag" in the UI and return to normal on undo.
+- **Cross-drive moves lose tags until S9.** Without content hashes, a file moved to another drive becomes a new row; the old
+  row is kept as missing with its tags, so nothing is lost, but the tags don't follow the file until hash relinking.
+- **Targets come from synthetic data (D11).** The measurements use a generated library; tag distributions in real use may
+  differ, which is what S6's in-suite benchmarks and S11's 1 M-file tests check.
 
 ## UI direction: current Apple Human Interface Guidelines
 - **Native window chrome**: the system draws it (unified toolbar, sidebar material, current macOS glass controls), so it follows
