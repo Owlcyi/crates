@@ -10,6 +10,7 @@ struct BrowserView: View {
     let switchLibrary: (UUID) -> Void
 
     @State private var isDropTargeted = false
+    @FocusState private var isSearchFocused: Bool
 
     private var library: LibraryModel { browser.library }
 
@@ -18,10 +19,13 @@ struct BrowserView: View {
             SidebarView(browser: browser, store: store, actions: actions, switchLibrary: switchLibrary)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 236, max: 340)
         } detail: {
+            // One search field for every place: a `.searchable` per place makes SwiftUI add the new
+            // toolbar item before removing the old one, which NSToolbar refuses (a crash).
             detail
+                .modifier(FilterField(browser: browser, isFocused: $isSearchFocused))
                 .inspector(isPresented: $browser.isInspectorPresented) {
                     InspectorView(browser: browser)
-                        .inspectorColumnWidth(min: 240, ideal: 280, max: 380)
+                        .inspectorColumnWidth(min: 240, ideal: 290, max: 400)
                 }
         }
         .navigationTitle(browser.title)
@@ -48,6 +52,8 @@ struct BrowserView: View {
             }
         }
         .onChange(of: library.roots) { browser.dropUnknownPlaces() }
+        // A scan finished or a folder was added: what is shown may have changed.
+        .onChange(of: library.revision) { Task { await browser.indexChanged() } }
         .focusedSceneValue(\.browser, browser)
         .alert("Something Went Wrong", isPresented: hasActionError) {
             Button("OK") {}
@@ -68,9 +74,11 @@ struct BrowserView: View {
                 LibraryOverviewView(browser: browser)
             case .folder(let location):
                 FolderBrowserView(browser: browser, location: location)
+            case .some(let place):
+                LibraryResultsView(browser: browser, place: place)
             case nil:
                 ContentUnavailableView("Nothing Selected", systemImage: "sidebar.left",
-                                       description: Text("Choose the overview or a folder in the sidebar."))
+                                       description: Text("Choose a place in the sidebar."))
             }
         }
     }
@@ -88,6 +96,15 @@ struct BrowserView: View {
             .controlGroupStyle(.navigation)
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            if browser.showsResults {
+                Picker("View", selection: Binding(get: { browser.results.viewMode }, set: { browser.results.viewMode = $0 })) {
+                    Label("Grid", systemImage: "square.grid.2x2").tag(ResultsModel.ViewMode.grid)
+                    Label("List", systemImage: "list.bullet").tag(ResultsModel.ViewMode.list)
+                }
+                .pickerStyle(.segmented)
+                .help("Show the files as a grid of thumbnails or as a list")
+                SortMenu(browser: browser)
+            }
             if library.isScanning {
                 Button("Stop Scanning", systemImage: "stop.circle") { library.cancelAll() }
                     .help("Stop every scan in this library")
@@ -105,7 +122,7 @@ struct BrowserView: View {
         }
     }
 
-    /// In a folder, scans its root; in the overview, every root.
+    /// In a folder, scans its root; elsewhere, every root.
     private func scan() {
         if let root = browser.currentRoot { library.scan(root.id) } else { library.scanAll() }
     }
@@ -116,12 +133,93 @@ struct BrowserView: View {
     }
 
     private var subtitle: String {
-        if case .folder = browser.place { return library.name }
-        guard let statistics = library.statistics else { return "" }
-        return inflected("^[\(statistics.fileCount) file](inflect: true)")
+        if browser.place == .overview || browser.place == nil {
+            guard let statistics = library.statistics else { return "" }
+            return inflected("^[\(statistics.fileCount) file](inflect: true)")
+        }
+        return library.name
     }
 
     private var hasActionError: Binding<Bool> {
         Binding(get: { library.actionError != nil }, set: { if !$0 { library.actionError = nil } })
+    }
+}
+
+/// The toolbar's search field: filters the results shown by name. Edit ▸ Filter (⌘F) focuses it.
+private struct FilterField: ViewModifier {
+    @Bindable var browser: BrowserModel
+    var isFocused: FocusState<Bool>.Binding
+
+    func body(content: Content) -> some View {
+        content
+            .searchable(text: $browser.filterText, placement: .toolbar, prompt: Text("Filter by Name"))
+            .searchFocused(isFocused)
+            .onChange(of: browser.wantsSearchFocus, initial: true) { _, wants in
+                guard wants else { return }
+                isFocused.wrappedValue = true
+                browser.wantsSearchFocus = false
+            }
+    }
+}
+
+/// How the results are ordered, for the grid (the list also sorts by its column headers).
+struct SortMenu: View {
+    let browser: BrowserModel
+
+    var body: some View {
+        Menu {
+            Picker("Sort By", selection: field) {
+                ForEach(ResultSort.Field.allCases, id: \.self) { field in
+                    Text(field.title).tag(field)
+                }
+            }
+            .pickerStyle(.inline)
+            Picker("Order", selection: ascending) {
+                Text(browser.sort.field.ascendingTitle).tag(true)
+                Text(browser.sort.field.descendingTitle).tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("Sort By", systemImage: "arrow.up.arrow.down")
+        }
+        .help("Change how the files are ordered")
+    }
+
+    private var field: Binding<ResultSort.Field> {
+        Binding(get: { browser.sort.field }, set: { field in
+            browser.setSort(ResultSort(field, ascending: field == .name || field == .kind))
+        })
+    }
+
+    private var ascending: Binding<Bool> {
+        Binding(get: { browser.sort.ascending }, set: { browser.setSort(ResultSort(browser.sort.field, ascending: $0)) })
+    }
+}
+
+extension ResultSort.Field {
+    var title: String {
+        switch self {
+        case .name: String(localized: "Name")
+        case .kind: String(localized: "Kind")
+        case .size: String(localized: "Size")
+        case .dateModified: String(localized: "Date Modified")
+        case .dateAdded: String(localized: "Date Added")
+        }
+    }
+
+    var ascendingTitle: String {
+        switch self {
+        case .name, .kind: String(localized: "A to Z")
+        case .size: String(localized: "Smallest First")
+        case .dateModified, .dateAdded: String(localized: "Oldest First")
+        }
+    }
+
+    var descendingTitle: String {
+        switch self {
+        case .name, .kind: String(localized: "Z to A")
+        case .size: String(localized: "Largest First")
+        case .dateModified, .dateAdded: String(localized: "Newest First")
+        }
     }
 }

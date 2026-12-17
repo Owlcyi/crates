@@ -3,17 +3,23 @@ import GRDB
 
 /// An open library: its database, its folders and its indexer.
 ///
-/// Obtained from `LibraryRegistry.openLibrary(id:)`, which backs the database up and migrates it
-/// first. The connection pool closes when the last reference to the library goes away.
+/// Obtained from `LibraryRegistry.openLibrary(id:)`. Opening only reads: the database is backed up,
+/// opened for writing and recorded as opened at the first change (see `DeferredWriteDatabase`). The
+/// connections close when the last reference to the library goes away.
 public final class Library: Sendable {
     public let summary: LibrarySummary
     public let indexer: LibraryIndexer
-    let database: DatabasePool
+    let database: DeferredWriteDatabase
 
-    init(summary: LibrarySummary, database: DatabasePool) {
+    init(summary: LibrarySummary, database: DeferredWriteDatabase) {
         self.summary = summary
         self.database = database
         indexer = LibraryIndexer(database: database)
+    }
+
+    /// A library on a database already open for writing (tools and tests).
+    convenience init(summary: LibrarySummary, database: DatabasePool) {
+        self.init(summary: summary, database: DeferredWriteDatabase(writable: database))
     }
 
     /// The library's folders, by name.
@@ -91,48 +97,59 @@ public final class Library: Sendable {
     /// reads the database. Ignored files are left out.
     public func folderContents(of location: FolderLocation) async throws -> FolderContents {
         try await database.read { db in
-            // Everything below "P/" sorts between "P/" and "P0" byte for byte ("0" follows "/"), which
-            // the (root_id, rel_path) index answers as a range. The root has no prefix.
-            let prefix = location.isRoot ? "" : location.path + "/"
-            let range = location.isRoot ? "" : "AND rel_path >= :low AND rel_path < :high"
-            // SQLite's substr and instr count characters (code points), not bytes.
-            var arguments: StatementArguments = ["root": location.rootID, "start": prefix.unicodeScalars.count + 1]
-            if !location.isRoot {
-                arguments += ["low": prefix, "high": location.path + "0"]
-            }
-
-            let folderRows = try Row.fetchAll(db, sql: """
-                SELECT substr(rest, 1, instr(rest, '/') - 1) AS name, COUNT(*) AS files,
-                       SUM(status IN ('missing', 'offline')) AS unavailable, MAX(mtime) AS latest,
-                       MAX(instr(substr(rest, instr(rest, '/') + 1), '/') > 0) AS nested
-                FROM (SELECT substr(rel_path, :start) AS rest, status, mtime FROM files
-                      WHERE root_id = :root AND status <> 'ignored' \(range))
-                WHERE instr(rest, '/') > 0
-                GROUP BY name
-                """, arguments: arguments)
-            let subfolders = try folderRows.map { row in
-                let name: String = try row.decode(forColumn: "name")
-                return FolderSummary(
-                    location: location.appending(name),
-                    name: name,
-                    fileCount: try row.decode(forColumn: "files"),
-                    unavailableCount: try row.decode(forColumn: "unavailable"),
-                    latestModified: try row.decode(Int64?.self, forColumn: "latest").map(Date.init(unixMilliseconds:)),
-                    hasSubfolders: try row.decode(forColumn: "nested")
-                )
-            }
-
+            let scope = Self.folderScope(location)
             let files = try Row.fetchAll(db, sql: """
-                SELECT id, root_id, rel_path, name, ext, kind, uti, size, mtime, btime, added_at, status FROM files
-                WHERE root_id = :root AND status <> 'ignored' \(range) AND instr(substr(rel_path, :start), '/') = 0
-                """, arguments: arguments).map(FileItem.init(row:))
-
+                SELECT \(FileItem.columns) FROM files
+                WHERE root_id = :root AND status <> 'ignored' \(scope.range) AND instr(substr(rel_path, :start), '/') = 0
+                """, arguments: scope.arguments).map(FileItem.init(row:))
             return FolderContents(
                 location: location,
-                subfolders: subfolders.sorted { Self.finderOrder($0.name, $1.name) },
+                subfolders: try Self.subfolders(of: location, in: db),
                 files: files.sorted { Self.finderOrder($0.name, $1.name) }
             )
         }
+    }
+
+    /// The folders directly inside a folder, with totals for everything below each, sorted by name.
+    /// Reads no file rows, so it stays quick for folders holding many files.
+    public func subfolders(of location: FolderLocation) async throws -> [FolderSummary] {
+        try await database.read { db in try Self.subfolders(of: location, in: db) }
+    }
+
+    private static func subfolders(of location: FolderLocation, in db: Database) throws -> [FolderSummary] {
+        let scope = folderScope(location)
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT substr(rest, 1, instr(rest, '/') - 1) AS name, COUNT(*) AS files,
+                   SUM(status IN ('missing', 'offline')) AS unavailable, MAX(mtime) AS latest,
+                   MAX(instr(substr(rest, instr(rest, '/') + 1), '/') > 0) AS nested
+            FROM (SELECT substr(rel_path, :start) AS rest, status, mtime FROM files
+                  WHERE root_id = :root AND status <> 'ignored' \(scope.range))
+            WHERE instr(rest, '/') > 0
+            GROUP BY name
+            """, arguments: scope.arguments)
+        return try rows.map { row in
+            let name: String = try row.decode(forColumn: "name")
+            return FolderSummary(
+                location: location.appending(name),
+                name: name,
+                fileCount: try row.decode(forColumn: "files"),
+                unavailableCount: try row.decode(forColumn: "unavailable"),
+                latestModified: try row.decode(Int64?.self, forColumn: "latest").map(Date.init(unixMilliseconds:)),
+                hasSubfolders: try row.decode(forColumn: "nested")
+            )
+        }
+        .sorted { finderOrder($0.name, $1.name) }
+    }
+
+    /// The rows below a folder. Everything below "P/" sorts between "P/" and "P0" byte for byte
+    /// ("0" follows "/"), which the (root_id, rel_path) index answers as a range; the root has no
+    /// prefix. `:start` is where the part below the folder begins (SQLite's substr and instr count
+    /// characters, that is code points, not bytes).
+    private static func folderScope(_ location: FolderLocation) -> (range: String, arguments: StatementArguments) {
+        let prefix = location.isRoot ? "" : location.path + "/"
+        var arguments: StatementArguments = ["root": location.rootID, "start": prefix.unicodeScalars.count + 1]
+        if !location.isRoot { arguments += ["low": prefix, "high": location.path + "0"] }
+        return (location.isRoot ? "" : "AND rel_path >= :low AND rel_path < :high", arguments)
     }
 
     /// Finder-like name order: case-insensitive, numbers by value ("file 2" before "file 10").
@@ -153,7 +170,10 @@ public final class Library: Sendable {
     }
 }
 
-private extension FileItem {
+extension FileItem {
+    static let columns = "id, root_id, rel_path, name, ext, kind, uti, size, mtime, btime, added_at, status"
+
+    /// The columns `FileItem.columns` selects, from a `files` row.
     init(row: Row) throws {
         self.init(
             id: try row.decode(forColumn: "id"),

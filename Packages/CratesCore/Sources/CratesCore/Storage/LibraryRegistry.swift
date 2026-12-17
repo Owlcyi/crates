@@ -15,6 +15,9 @@ private let logger = Log.logger("LibraryRegistry")
 /// Every method does blocking file and database work; call them off the main thread.
 /// The class is `Sendable` because its state is immutable and `DatabaseQueue` serializes access
 /// to `app.db` (the job of the `Mutex<Connection>` in Rust).
+///
+/// Opening the registry or a library only reads. Each database is backed up and opened for writing
+/// at its first change (or at once when its schema needs migrating): see `DeferredWriteDatabase`.
 public final class LibraryRegistry: Sendable {
     public static let maximumNameLength = 120
 
@@ -25,25 +28,36 @@ public final class LibraryRegistry: Sendable {
     }
 
     public let dataDirectory: URL
-    private let appDatabase: DatabaseQueue
+    private let appDatabase: DeferredWriteDatabase
 
-    /// Opens the registry in `dataDirectory`, creating it on first launch and bringing `app.db`'s
-    /// schema up to date, as `AppStore::open` does. An existing `app.db` is backed up first (see
-    /// `DatabaseBackup`). Library databases are not touched.
+    /// Opens the registry in `dataDirectory`, creating it on first launch, as `AppStore::open` does.
+    /// An existing `app.db` is only read: it is backed up (see `DatabaseBackup`), opened for writing
+    /// and migrated at its first change, or at once if its schema is older than this version supports.
+    /// Library databases are not touched.
     public init(dataDirectory: URL) throws {
         self.dataDirectory = dataDirectory
-        try FileManager.default.createDirectory(
-            at: dataDirectory.appending(path: "libraries"), withIntermediateDirectories: true
-        )
         let appDatabaseURL = dataDirectory.appending(path: "app.db")
-        // Opening for writing can change the file (WAL setup, migrations), so back up an existing registry first.
-        if FileManager.default.fileExists(atPath: appDatabaseURL.path) {
+        let openWriter: @Sendable () throws -> any DatabaseWriter = {
+            // Opening for writing can change the file (WAL setup, migrations), so back up first.
             try DatabaseBackup.ensureRecentBackup(
                 of: appDatabaseURL, in: dataDirectory.appending(path: "backups"), prefix: "app"
             )
+            let queue = try DatabaseFactory.openAppDatabase(at: appDatabaseURL)
+            try Migrator.app.migrate(queue)
+            return queue
         }
-        appDatabase = try DatabaseFactory.openAppDatabase(at: appDatabaseURL)
-        try Migrator.app.migrate(appDatabase)
+        if FileManager.default.fileExists(atPath: appDatabaseURL.path) {
+            appDatabase = try DeferredWriteDatabase.open(appDatabaseURL, migrator: .app, reader: DatabaseFactory.openDatabaseForInspection,
+                                                         openWriter: openWriter)
+        } else {
+            // A new registry: nothing to protect yet.
+            try FileManager.default.createDirectory(
+                at: dataDirectory.appending(path: "libraries"), withIntermediateDirectories: true
+            )
+            let queue = try DatabaseFactory.openAppDatabase(at: appDatabaseURL)
+            try Migrator.app.migrate(queue)
+            appDatabase = DeferredWriteDatabase(writable: queue)
+        }
     }
 
     // MARK: - Listing
@@ -119,12 +133,15 @@ public final class LibraryRegistry: Sendable {
         )
     }
 
-    /// Opens a library for reading and writing: checks its database, backs it up (unless a backup
-    /// from the last 24 hours exists), brings its schema up to date and records it as opened.
-    /// Nothing is written to `library.db` when the backup fails.
+    /// Opens a library: checks its database and opens it for reading. Nothing is written, to it or to
+    /// `app.db`, until the library first changes; then its database is backed up (unless a backup
+    /// from the last 24 hours exists), opened for writing and migrated, and the library is recorded
+    /// as opened. A database whose schema is older than this version supports is migrated (so backed
+    /// up and recorded) at once. Nothing is written to `library.db` when the backup fails.
     public func openLibrary(id: UUID) throws -> Library {
         guard let row = try appDatabase.read({ db in
-            try Row.fetchOne(db, sql: "SELECT name, created_at FROM libraries WHERE id = ?", arguments: [id.storageString])
+            try Row.fetchOne(db, sql: "SELECT name, created_at, last_opened_at FROM libraries WHERE id = ?",
+                             arguments: [id.storageString])
         }) else {
             throw CratesError.libraryNotFound(id.storageString)
         }
@@ -140,25 +157,32 @@ public final class LibraryRegistry: Sendable {
         case .unreadable(let reason):
             throw CratesError.libraryDatabaseUnreadable(id: id.storageString, reason: reason)
         }
-        // Before the first connection that can write: even opening a pool may change the file.
-        try DatabaseBackup.ensureRecentBackup(
-            of: libraryDatabaseURL(for: id), in: libraryDirectory(for: id).appending(path: "backups"), prefix: "library"
-        )
-        let database = try DatabaseFactory.openLibraryDatabase(at: libraryDatabaseURL(for: id))
-        try Migrator.library.migrate(database)
-
-        let openedAt = Date.now.unixMilliseconds
-        try appDatabase.write { db in
-            try db.execute(
-                sql: "UPDATE libraries SET last_opened_at = ? WHERE id = ?",
-                arguments: [openedAt, id.storageString]
-            )
+        let databaseURL = libraryDatabaseURL(for: id), backups = libraryDirectory(for: id).appending(path: "backups")
+        let appDatabase = appDatabase
+        let openWriter: @Sendable () throws -> any DatabaseWriter = {
+            // Before the first connection that can write: even opening a pool may change the file.
+            try DatabaseBackup.ensureRecentBackup(of: databaseURL, in: backups, prefix: "library")
+            let pool = try DatabaseFactory.openLibraryDatabase(at: databaseURL)
+            try Migrator.library.migrate(pool)
+            // The library's first change since it was opened: now it counts as opened. A failure here
+            // only loses the time, so it doesn't stop the change.
+            do {
+                try appDatabase.write { db in
+                    try db.execute(sql: "UPDATE libraries SET last_opened_at = ? WHERE id = ?",
+                                   arguments: [Date.now.unixMilliseconds, id.storageString])
+                }
+            } catch {
+                logger.error("Couldn't record library \(id.storageString, privacy: .public) as opened: \(error)")
+            }
+            return pool
         }
+        let database = try DeferredWriteDatabase.open(databaseURL, migrator: .library,
+                                                      reader: DatabaseFactory.openReadOnlyLibraryDatabase, openWriter: openWriter)
         let summary = LibrarySummary(
             id: id,
             name: try row.decode(forColumn: "name"),
             createdAt: Date(unixMilliseconds: try row.decode(forColumn: "created_at")),
-            lastOpenedAt: Date(unixMilliseconds: openedAt),
+            lastOpenedAt: try row.decode(Int64?.self, forColumn: "last_opened_at").map(Date.init(unixMilliseconds:)),
             status: inspectLibrary(id)
         )
         return Library(summary: summary, database: database)

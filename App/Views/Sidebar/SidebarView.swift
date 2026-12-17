@@ -1,10 +1,12 @@
 import CratesCore
 import SwiftUI
 
-/// The library switcher, then the library's places: the overview and its folder tree.
+/// The library switcher, then the library's places: Library (whole-library results) and Locations
+/// (its folders as a tree). Every place opens the same results grid.
 ///
-/// Sections are by kind of place, so Collections and Tags join as sections of their own when their
-/// milestones add them; `SidebarItem` gains a case for each.
+/// Sections follow the approved order Library · Tags · Collections · Locations; Tags (S5) and
+/// Collections (S7) join as sections of their own when their milestones add them, each with a
+/// `SidebarItem` case. Nothing is shown for them before they exist.
 struct SidebarView: View {
     @Bindable var browser: BrowserModel
     let store: LibraryStore
@@ -16,10 +18,11 @@ struct SidebarView: View {
     var body: some View {
         List(selection: $browser.sidebarSelection) {
             Section("Library") {
-                Label("Overview", systemImage: "square.grid.2x2")
-                    .tag(SidebarItem.overview)
+                ForEach(SidebarItem.libraryPlaces, id: \.self) { place in
+                    LibraryPlaceRow(place: place, library: library)
+                }
             }
-            Section("Folders") {
+            Section("Locations") {
                 ForEach(library.roots) { root in
                     FolderTreeNode(browser: browser, location: FolderLocation(rootID: root.id), root: root, summary: nil)
                 }
@@ -32,7 +35,9 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .top, spacing: 0) {
-            LibrarySwitcher(library: library, store: store, actions: actions, switchLibrary: switchLibrary)
+            LibrarySwitcher(library: library, store: store, actions: actions, switchLibrary: switchLibrary) {
+                browser.go(to: .overview)
+            }
                 .padding(.horizontal, 10)
                 .padding(.top, 4)
                 .padding(.bottom, 6)
@@ -48,6 +53,47 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+        }
+    }
+}
+
+/// All Files, Untagged, Recently Added or Missing & Offline, with a count where it is known.
+private struct LibraryPlaceRow: View {
+    let place: SidebarItem
+    let library: LibraryModel
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .badge(badge)
+            .tag(place)
+    }
+
+    private var title: String {
+        switch place {
+        case .allFiles: String(localized: "All Files")
+        case .untagged: String(localized: "Untagged")
+        case .recentlyAdded: String(localized: "Recently Added")
+        case .unavailable: String(localized: "Missing & Offline")
+        default: ""
+        }
+    }
+
+    private var symbol: String {
+        switch place {
+        case .allFiles: "photo.on.rectangle.angled"
+        case .untagged: "tag.slash"
+        case .recentlyAdded: "clock"
+        case .unavailable: "exclamationmark.triangle"
+        default: "questionmark"
+        }
+    }
+
+    private var badge: Text? {
+        guard let statistics = library.statistics else { return nil }
+        switch place {
+        case .allFiles: return Text(statistics.fileCount, format: .number)
+        case .unavailable where statistics.unavailableCount > 0: return Text(statistics.unavailableCount, format: .number)
+        default: return nil
         }
     }
 }
@@ -95,7 +141,7 @@ private struct FolderTreeNode: View {
         // Roots load at once (to know whether to show a disclosure triangle), subfolders when opened.
         .task(id: LoadKey(revision: library.revision, isExpanded: isExpanded.wrappedValue)) {
             guard root != nil || isExpanded.wrappedValue else { return }
-            children = try? await library.contents(of: location).subfolders
+            children = try? await library.subfolders(of: location)
         }
     }
 
@@ -149,6 +195,7 @@ private struct LibrarySwitcher: View {
     let store: LibraryStore
     let actions: WindowActions
     let switchLibrary: (UUID) -> Void
+    let showOverview: () -> Void
 
     var body: some View {
         Menu {
@@ -161,6 +208,8 @@ private struct LibrarySwitcher: View {
                     .disabled(!summary.isAvailable)
                 }
             }
+            Divider()
+            Button("Library Overview", action: showOverview)
             Divider()
             Button("New Library…", action: actions.newLibrary)
             if let rename = actions.renameLibrary { Button("Rename “\(library.name)”…", action: rename) }

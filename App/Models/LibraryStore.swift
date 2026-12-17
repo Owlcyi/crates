@@ -21,14 +21,17 @@ final class LibraryStore {
     private(set) var unreadableEntries: [UnreadableRegistryEntry] = []
 
     private let dataDirectory: URL?
+    /// Thumbnails go in a folder per library below this.
+    private let cacheDirectory: URL?
     private var registry: LibraryRegistry?
     private var loading: Task<Void, Never>?
     private var openLibraries: [UUID: LibraryModel] = [:]
     private var opening: [UUID: Task<LibraryModel, any Error>] = [:]
 
-    /// `nil` means no data directory may be used (a Debug build started without one).
-    init(dataDirectory: URL?) {
+    /// `nil` means no data directory may be used (a development build started without one).
+    init(dataDirectory: URL?, cacheDirectory: URL?) {
         self.dataDirectory = dataDirectory
+        self.cacheDirectory = cacheDirectory
     }
 
     /// Opens the registry and lists the libraries. Safe to call from every window: the work runs once.
@@ -46,7 +49,7 @@ final class LibraryStore {
 
     private func performLoad() async {
         guard let dataDirectory else {
-            phase = .failed(String(localized: "Debug builds only use a data folder passed with -CratesDataDirectory <folder>, so they never touch real libraries."))
+            phase = .failed(String(localized: "Development builds only use a data folder passed with -CratesDataDirectory <folder>, so they never touch real libraries."))
             return
         }
         do {
@@ -104,12 +107,15 @@ final class LibraryStore {
         if let open = openLibraries[id] { return open }
         if let pending = opening[id] { return try await pending.value }
         await load()
-        guard let registry else { throw CratesError.invalidInput(String(localized: "The library list isn’t available.")) }
+        guard let registry, let cacheDirectory else {
+            throw CratesError.invalidInput(String(localized: "The library list isn’t available."))
+        }
+        let thumbnailFolder = cacheDirectory.appending(path: "Thumbnails/\(id.uuidString.lowercased())", directoryHint: .isDirectory)
         // Made outside the task, so the task itself doesn't capture `self` at all.
         let onChange: @MainActor () async -> Void = { [weak self] in await self?.reload() }
         let task = Task<LibraryModel, any Error> {
             let library = try await Self.background { try registry.openLibrary(id: id) }
-            return LibraryModel(library: library, onChange: onChange)
+            return LibraryModel(library: library, thumbnailFolder: thumbnailFolder, onChange: onChange)
         }
         opening[id] = task
         defer { opening[id] = nil }

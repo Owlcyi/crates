@@ -92,10 +92,10 @@ struct MainWindow: View {
         }
     }
 
-    /// `-CratesOpenLibrary <id>` picks the first window's library in Debug builds, for development.
-    /// Later windows (⌘N) start on the most recent library, as in Release builds.
+    /// `-CratesOpenLibrary <id>` picks the first window's library in development builds (Debug and
+    /// Release, not Distribution). Later windows (⌘N) start on the most recent library, as in distribution builds.
     private static func launchLibrary(in store: LibraryStore) -> UUID? {
-        #if DEBUG
+        #if !CRATES_DISTRIBUTION
         guard !didUseLaunchLibrary else { return nil }
         didUseLaunchLibrary = true
         return UserDefaults.standard.string(forKey: "CratesOpenLibrary").flatMap(UUID.init(uuidString:))
@@ -105,7 +105,7 @@ struct MainWindow: View {
         #endif
     }
 
-    #if DEBUG
+    #if !CRATES_DISTRIBUTION
     @MainActor private static var didUseLaunchLibrary = false
     #endif
 

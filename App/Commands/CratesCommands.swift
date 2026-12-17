@@ -1,3 +1,4 @@
+import CratesCore
 import SwiftUI
 
 /// Actions that belong to a window rather than to the library it shows.
@@ -15,11 +16,17 @@ extension FocusedValues {
     @Entry var windowActions: WindowActions?
 }
 
-/// The File, Go and Library menu items. Each acts on the key window through its focused values,
+/// The File, Edit, View, Go and Library menu items. Each acts on the key window through its focused values,
 /// and is disabled when that window can't do it.
 struct CratesCommands: Commands {
     @FocusedValue(\.browser) private var browser
     @FocusedValue(\.windowActions) private var window
+
+    private func resize(by factor: Double) {
+        guard let results = browser?.results else { return }
+        let width = results.gridItemWidth * factor
+        results.gridItemWidth = min(max(width, ResultsModel.gridItemWidths.lowerBound), ResultsModel.gridItemWidths.upperBound)
+    }
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
@@ -28,12 +35,54 @@ struct CratesCommands: Commands {
             Button("Add Folders…") { browser?.isImportingFolders = true }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(browser?.library.phase != .ready)
+            Divider()
+            Button("Quick Look") { browser?.results.quickLook?() }
+                .keyboardShortcut("y")
+                .disabled(browser?.showsResults != true || browser?.results.selection.isEmpty != false)
         }
 
         CommandGroup(after: .textEditing) {
-            Button("Find in Folder") { browser?.wantsSearchFocus = true }
+            // Available in every place: from the overview, typing filters All Files.
+            Button("Filter by Name") { browser?.wantsSearchFocus = true }
                 .keyboardShortcut("f")
-                .disabled(browser?.currentLocation == nil)
+                .disabled(browser == nil)
+        }
+
+        CommandGroup(before: .toolbar) {
+            Button("as Grid") { browser?.results.viewMode = .grid }
+                .keyboardShortcut("1")
+                .disabled(browser?.showsResults != true)
+            Button("as List") { browser?.results.viewMode = .list }
+                .keyboardShortcut("2")
+                .disabled(browser?.showsResults != true)
+            Divider()
+            Button("Bigger Thumbnails") { resize(by: 1.25) }
+                .keyboardShortcut("+")
+                .disabled(browser?.showsResults != true || browser?.results.viewMode != .grid)
+            Button("Smaller Thumbnails") { resize(by: 0.8) }
+                .keyboardShortcut("-")
+                .disabled(browser?.showsResults != true || browser?.results.viewMode != .grid)
+            Menu("Sort By") {
+                ForEach(ResultSort.Field.allCases, id: \.self) { field in
+                    Toggle(field.title, isOn: Binding(
+                        get: { browser?.sort.field == field },
+                        set: { if $0 { browser?.setSort(ResultSort(field, ascending: field == .name || field == .kind)) } }
+                    ))
+                }
+                Divider()
+                if let browser {
+                    Toggle(browser.sort.field.ascendingTitle, isOn: Binding(
+                        get: { browser.sort.ascending },
+                        set: { if $0 { browser.setSort(ResultSort(browser.sort.field, ascending: true)) } }
+                    ))
+                    Toggle(browser.sort.field.descendingTitle, isOn: Binding(
+                        get: { !browser.sort.ascending },
+                        set: { if $0 { browser.setSort(ResultSort(browser.sort.field, ascending: false)) } }
+                    ))
+                }
+            }
+            .disabled(browser?.showsResults != true)
+            Divider()
         }
 
         CommandMenu("Go") {
@@ -46,11 +95,19 @@ struct CratesCommands: Commands {
             Button("Enclosing Folder") { browser?.goToEnclosingFolder() }
                 .keyboardShortcut(.upArrow)
                 .disabled(browser?.canGoToEnclosingFolder != true)
-            Button("Open") {
-                if let browser { browser.open(browser.selection) }
-            }
-            .keyboardShortcut(.downArrow)
-            .disabled(browser?.selection.isEmpty != false)
+            Button("Open") { browser?.openSelection() }
+                .keyboardShortcut(.downArrow)
+                .disabled(browser?.showsResults != true || browser?.results.selection.isEmpty != false)
+            Divider()
+            Button("All Files") { browser?.go(to: .allFiles) }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(browser == nil)
+            Button("Untagged") { browser?.go(to: .untagged) }
+                .disabled(browser == nil)
+            Button("Recently Added") { browser?.go(to: .recentlyAdded) }
+                .disabled(browser == nil)
+            Button("Missing & Offline") { browser?.go(to: .unavailable) }
+                .disabled(browser == nil)
             Divider()
             Button("Library Overview") { browser?.go(to: .overview) }
                 .keyboardShortcut("0")

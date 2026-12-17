@@ -24,7 +24,8 @@ the same second. Files ending in `.partial` are unfinished copies from an interr
    Moving the `-wal` and `-shm` files matters: left next to a restored `library.db`, SQLite would try to apply them to it.
 4. **Copy** the backup you want (for instance `backups/library-20261214-094156Z.db`) into the library folder and rename the
    copy to `library.db`. Keep the original in `backups/`.
-5. Start Crates. It opens the restored file, backs it up again, and brings its schema up to date if the backup is older.
+5. Start Crates. It opens the restored file for reading only; it backs it up again before its first change, and brings its
+   schema up to date (after a backup) right away if the backup is older.
 
 `app.db` is restored the same way, in the data folder itself, with `backups/app-…db`.
 

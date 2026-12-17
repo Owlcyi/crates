@@ -23,10 +23,11 @@ Crates libraries stay openable by it until a future database migration (v3) is n
 
 **Working today:** create, list, rename and switch libraries; add folders and drives; scan them natively (renames and moves
 followed, drives that are unplugged kept as offline); verified backups before any database change; one window per library
-with a sidebar folder tree, a library overview, a sortable folder browser with back/forward, an inspector and menus.
+with a sidebar (All Files, Untagged, Recently Added, Missing & Offline, and the folder tree), a thumbnail grid and a sortable
+list for every place (Quick Look, filter by name, drag out as copies, keyboard navigation), back/forward, a library overview,
+an inspector with a preview, and menus. S4 is implemented and in review.
 **Next:** the [tag-first plan](docs/ARCHITECTURE.md#product-direction-tag-first-discovery-approved-2026-12-14), approved
-2026-12-14: the visual grid, list and thumbnails (S4), then tag management, hierarchy and assignment (S5), tag search and
-filters (S6), and the rest below. Tags already exist in the database format; nothing in the app reads or writes them yet.
+2026-12-14: tag management, hierarchy and assignment (S5), tag search and filters (S6), and the rest below. Tags already exist in the database format; nothing in the app reads or writes them yet.
 
 | Milestone | Status |
 |---|---|
@@ -34,7 +35,7 @@ filters (S6), and the rest below. Tags already exist in the database format; not
 | S1 Core foundation (`CratesCore`, database, migrations, library list) | ✅ Done |
 | S2 Native file scanner, volumes, backups | ✅ Done: [notes](docs/ARCHITECTURE.md#s2-notes-2026-12-14) |
 | S3 App interface and navigation | ✅ Done: [notes](docs/ARCHITECTURE.md#s3-notes-2026-12-14) |
-| S4 Visual results: a reusable grid/list/thumbnail results view (folders first, then tags, filters, collections), Quick Look | Next |
+| S4 Visual results: a reusable grid/list/thumbnail results view (folders first, then tags, filters, collections), Quick Look | Implemented, in review: [notes](docs/ARCHITECTURE.md#s4-notes-2026-12-14) |
 | S5 Tags: management, hierarchy, assignment | Planned |
 | S6 Tag search and filters (AND / OR / NOT, type, location, dates) | Planned |
 | S7 Collections and saved searches | Planned |
@@ -55,10 +56,12 @@ can be undone; full database backups are made before schema migrations (verified
 
 ```
 Crates.xcodeproj         Xcode project: the Crates app target and a shared scheme
-App/                     App target: models, commands and SwiftUI views (a window per library: sidebar, browser, inspector)
+App/                     App target: models, commands and SwiftUI views (a window per library: sidebar, browser, inspector);
+                         App/Results/ holds the reusable AppKit grid, list and Quick Look support
 Packages/CratesCore/     Swift package with all storage and logic, no UI imports
   Sources/CratesCore/      Storage (database, migrations, registry, backups), Indexing (walker, rules, classifier,
-                           change detection, writer, indexer), Volumes, Model, errors
+                           change detection, writer, indexer), Volumes, Results (result sources → SQL → file ids),
+                           Thumbnails (Quick Look thumbnails, memory and disk cache), Model, errors
   Tests/CratesCoreTests/   Package tests, including legacy compatibility tests and their fixtures
 Tools/legacy-check/      Rust tool that checks the Swift app against the legacy core (frozen with legacy/)
 Resources/               App resources (master app icon)
@@ -77,12 +80,14 @@ legacy/tauri/            Earlier prototype, kept for reference: Rust core, React
 Native app:
 ```sh
 swift test --package-path Packages/CratesCore                          # package tests
-xcodebuild -project Crates.xcodeproj -scheme Crates build               # the app
+xcodebuild -project Crates.xcodeproj -scheme Crates build               # the app (Debug)
 open Crates.xcodeproj                                                   # or build and run in Xcode
 ```
-Debug builds only open a data directory passed as `-CratesDataDirectory <folder>`; the shared scheme passes the
-git-ignored `.dev-data/` folder, so development never touches real libraries. Release builds default to the shared data
-location below.
+Three configurations: **Debug** and **Release** are development builds ("Crates Dev", bundle identifier
+`dev.filelibrary.crates.dev`) and only open a data directory passed as `-CratesDataDirectory <folder>`; without one they
+open nothing and say so, whoever launches them (a double-click, Xcode, a crash dialog's "Reopen"). The shared scheme passes
+the git-ignored `.dev-data/` folder. Only **Distribution** (used by Product ▸ Archive; "Crates", `dev.filelibrary.crates`)
+defaults to the shared data location below.
 
 Compatibility check against the legacy core (writes only into the folder you give it):
 ```sh
@@ -99,7 +104,14 @@ Optional package tests, each switched on by an environment variable:
 ```sh
 CRATES_DISK_IMAGE_TESTS=1 swift test --package-path Packages/CratesCore --filter ExternalVolumeTests   # attaches a small disk image
 CRATES_BENCH_CONTENT=<folder> swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter ScanBenchmarkTests
+# Builds a generated library in a new scratch folder (refuses ~/Library and existing folders), then benchmarks its result queries
+CRATES_DEV_DATA=<new folder> CRATES_DEV_CONTENT=<folder to index> swift test --package-path Packages/CratesCore --filter DevelopmentLibrary
+CRATES_BENCH_DATA=<data folder> CRATES_BENCH_LIBRARY=<library id> swift test -c release --package-path Packages/CratesCore --filter ResultBenchmark
 ```
+The app's scrolling benchmark runs a scripted scroll through the grid and the list and writes its measurements as JSON:
+`Crates.app/Contents/MacOS/Crates -CratesDataDirectory <data folder> -CratesBenchmark <output.json>` (it takes the window's
+focus for about 40 seconds, then quits). Use the Release configuration for it: a development build, so a crash relaunch
+without the arguments opens nothing (see [ARCHITECTURE.md, Release-launch safety](docs/ARCHITECTURE.md#release-launch-safety-2026-12-17)).
 
 Legacy app:
 ```sh
@@ -110,7 +122,10 @@ cargo test -p flib-core
 ```
 
 Both apps use the same data location, `~/Library/Application Support/dev.filelibrary.desktop/`, and the same database format.
-Crates backs a database up before it first writes to it; see [docs/RECOVERY.md](docs/RECOVERY.md) to restore one.
+Crates keeps its thumbnail cache separately, in `~/Library/Caches/dev.filelibrary.crates/Thumbnails/` (at most 2 GB per
+library; safe to delete).
+Opening a library only reads it. Crates backs a database up before it first changes it, and records a library as opened
+at that first change; see [docs/RECOVERY.md](docs/RECOVERY.md) to restore a backup.
 
 ## Principles
 

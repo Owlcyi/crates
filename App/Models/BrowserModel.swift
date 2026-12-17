@@ -3,110 +3,115 @@ import CratesCore
 import Foundation
 import Observation
 
-/// A place the sidebar can select. Collections and tags join this enum when their milestones add them.
+/// A place the sidebar can select. Tags (S5) and collections (S7) join this enum when their
+/// milestones add them, each mapping to a `ResultSource`.
 enum SidebarItem: Hashable, Sendable {
+    case allFiles
+    case untagged
+    case recentlyAdded
+    case unavailable
     case overview
     case folder(FolderLocation)
 
     var location: FolderLocation? {
         if case .folder(let location) = self { location } else { nil }
     }
-}
 
-/// A row of the folder browser: a subfolder or a file.
-enum BrowserItem: Identifiable, Hashable {
-    case folder(FolderSummary)
-    case file(FileItem)
+    /// The library-wide places, in sidebar order.
+    static let libraryPlaces: [SidebarItem] = [.allFiles, .untagged, .recentlyAdded, .unavailable]
 
-    enum ID: Hashable {
-        case folder(FolderLocation)
-        case file(Int64)
-    }
+    /// Recently Added covers this many days.
+    static let recentDays = 30
 
-    var id: ID {
+    /// What the place shows as results; nil for the overview.
+    var resultSource: ResultSource? {
         switch self {
-        case .folder(let folder): .folder(folder.location)
-        case .file(let file): .file(file.id)
+        case .allFiles: .allFiles
+        case .untagged: .untagged
+        case .recentlyAdded:
+            // From the start of the day, so the query stays the same all day long.
+            .recentlyAdded(since: Calendar.current.startOfDay(for: .now.addingTimeInterval(-Double(Self.recentDays) * 86_400)))
+        case .unavailable: .unavailable
+        case .folder(let location): .folder(location)
+        case .overview: nil
         }
     }
 
-    var name: String {
+    /// Places of one kind share a remembered order.
+    fileprivate var sortKey: String {
         switch self {
-        case .folder(let folder): folder.name
-        case .file(let file): file.name
+        case .folder: "folder"
+        default: String(describing: self)
         }
     }
 
-    // Sort keys: `Table` sorts with key paths, which need non-optional `Comparable` values.
-    var sortModified: Date {
+    fileprivate var defaultSort: ResultSort {
         switch self {
-        case .folder(let folder): folder.latestModified ?? .distantPast
-        case .file(let file): file.modified ?? .distantPast
-        }
-    }
-
-    var sortSize: Int64 {
-        switch self {
-        case .folder(let folder): Int64(folder.fileCount)
-        case .file(let file): file.size ?? -1
-        }
-    }
-
-    var kindName: String {
-        switch self {
-        case .folder: String(localized: "Folder")
-        case .file(let file): file.kind.singularName
+        case .folder, .unavailable, .overview: .name
+        case .allFiles, .untagged: .newestFirst
+        case .recentlyAdded: .recentlyAddedFirst
         }
     }
 }
 
 /// What the inspector describes.
-enum InspectorSubject {
+enum InspectorSubject: Equatable {
     case library
     case root(LibraryRoot)
     case folder(FolderLocation, FolderSummary?)
     case file(FileItem)
-    case multiple(folders: Int, files: [FileItem])
+    /// Several files; their rows may not all be loaded, so only ids.
+    case files(Set<Int64>)
+    /// A selected file whose row is still loading.
+    case loading
     case nothing
 }
 
-/// One window's browsing state: where it is, what is listed and selected, and how it is sorted and
-/// filtered. Business logic stays in `LibraryModel` and CratesCore; this type only decides what the
-/// window shows.
+/// One window's browsing state: where it is, and the results it shows there. Business logic stays
+/// in `LibraryModel` and CratesCore; the results component (`ResultsModel`) only displays and
+/// selects. This type connects the two: it turns places into result sources and acts on what the
+/// user does with results.
 @MainActor @Observable
 final class BrowserModel {
-    enum ContentState: Equatable {
-        case idle
-        case loading
-        case loaded
-        case failed(String)
-    }
-
     let library: LibraryModel
-    private(set) var history = NavigationHistory<SidebarItem>(current: .overview)
+    let results: ResultsModel
+    private(set) var history = NavigationHistory<SidebarItem>(current: .allFiles)
     /// Set when the user clears the sidebar selection; the history keeps its place.
     private var selectionCleared = false
 
-    private(set) var contentState = ContentState.idle
-    private(set) var contents: FolderContents?
-    /// Rows to show: the current folder's contents, filtered and sorted, folders first.
-    private(set) var visibleItems: [BrowserItem] = []
-    var selection: Set<BrowserItem.ID> = []
-    var sortOrder = [KeyPathComparator(\BrowserItem.name, comparator: .localizedStandard)] {
-        didSet { rebuildItems() }
-    }
+    /// Text in the toolbar's search field: filters the results by name.
     var filterText = "" {
-        didSet { rebuildItems() }
+        didSet { scheduleFilter() }
     }
+    /// The current folder's subfolders, shown above its files.
+    private(set) var subfolders: [FolderSummary] = []
     /// Sidebar folders whose disclosure triangle is open.
     var expandedFolders: Set<FolderLocation> = []
     var isInspectorPresented = true
     var isImportingFolders = false
-    /// A request from Edit ▸ Find in Folder (⌘F): the folder view focuses its search field, then resets this.
+    /// A request from Edit ▸ Filter (⌘F): the view focuses the search field, then resets this.
     var wantsSearchFocus = false
+
+    @ObservationIgnored private var sorts: [String: ResultSort] = [:]
+    @ObservationIgnored private var filterTask: Task<Void, Never>?
 
     init(library: LibraryModel) {
         self.library = library
+        results = ResultsModel(provider: library)
+        results.actions = ResultsActions(
+            open: { [weak self] files in self?.open(files) },
+            sortChanged: { [weak self] sort in
+                guard let self, let place else { return }
+                sorts[place.sortKey] = sort
+            },
+            extraMenuItems: { [weak self] files in
+                guard let self, files.count == 1, place?.location != files[0].folder else { return [] }
+                return [ResultsMenuItem(title: String(localized: "Show in Enclosing Folder")) { [weak self] in
+                    self?.showInEnclosingFolder(files[0])
+                }]
+            }
+        )
+        showResults()
     }
 
     // MARK: - Navigation
@@ -119,6 +124,9 @@ final class BrowserModel {
     var currentLocation: FolderLocation? { place?.location }
 
     var currentRoot: LibraryRoot? { currentLocation.flatMap { library.root($0.rootID) } }
+
+    /// Whether the window shows results (every place but the overview).
+    var showsResults: Bool { place?.resultSource != nil }
 
     /// For `List(selection:)`: selecting visits the item, so Back returns to the previous one.
     var sidebarSelection: SidebarItem? {
@@ -165,91 +173,120 @@ final class BrowserModel {
     /// Up one folder; from a root, up to the overview.
     func goToEnclosingFolder() {
         guard let location = currentLocation else { return }
-        let target: SidebarItem = location.parent.map { .folder($0) } ?? .overview
-        go(to: target)
-        // Select the folder we came from, as the Finder does.
-        if location.parent != nil { selection = [.folder(location)] }
+        go(to: location.parent.map { .folder($0) } ?? .overview)
     }
 
-    private func didMove() {
-        selection = []
-        filterText = ""
-        contents = nil
-        visibleItems = []
-        contentState = .idle
+    /// Opens a file's folder in this window with the file selected.
+    func showInEnclosingFolder(_ file: FileItem) {
+        selectionCleared = false
+        let target = SidebarItem.folder(file.folder)
+        if target != place { history.visit(target) }
+        didMove(revealing: file.id)
+    }
+
+    private func didMove(revealing file: Int64? = nil) {
+        filterTask?.cancel()
+        if !filterText.isEmpty { filterText = "" }
+        subfolders = []
         // Reveal the place in the sidebar tree.
         if let location = currentLocation {
             for ancestor in location.ancestry.dropLast() { expandedFolders.insert(ancestor) }
         }
+        showResults(revealing: file)
     }
 
     /// Forgets places that no longer exist (a root no longer in the library).
     func dropUnknownPlaces() {
         let rootIDs = Set(library.roots.map(\.id))
         history.removeAll { item in item.location.map { !rootIDs.contains($0.rootID) } ?? false }
-        if history.current == nil { history.visit(.overview) }
+        if history.current == nil { history.visit(.allFiles) }
     }
 
-    // MARK: - Contents
+    // MARK: - Results
 
-    /// Loads the current folder's listing (cached by `LibraryModel` per index revision).
-    func loadContents() async {
-        guard let location = currentLocation else { return }
-        if contents?.location != location { contentState = .loading }
-        do {
-            let loaded = try await library.contents(of: location)
-            guard loaded.location == currentLocation else { return } // the user moved on meanwhile
-            contents = loaded
-            contentState = .loaded
-            let known = Set(loaded.subfolders.map { BrowserItem.ID.folder($0.location) } + loaded.files.map { .file($0.id) })
-            selection.formIntersection(known)
-            rebuildItems()
-        } catch is CancellationError {
-            return
-        } catch {
-            contentState = .failed(error.localizedDescription)
-        }
+    /// The order the results are in now, as the Sort menus show it. Read from the results' own query
+    /// (observed), so a change from anywhere (a list column header, either menu) shows at once, and
+    /// switching between grid and list changes nothing.
+    var sort: ResultSort {
+        if showsResults, let current = results.query?.sort { return current }
+        return rememberedSort
     }
 
-    private func rebuildItems() {
-        guard let contents else {
-            visibleItems = []
-            return
-        }
-        let query = filterText.trimmingCharacters(in: .whitespaces)
-        func matches(_ name: String) -> Bool {
-            query.isEmpty || name.localizedStandardContains(query)
-        }
-        let folders = contents.subfolders.filter { matches($0.name) }.map(BrowserItem.folder).sorted(using: sortOrder)
-        let files = contents.files.filter { matches($0.name) }.map(BrowserItem.file).sorted(using: sortOrder)
-        visibleItems = folders + files
+    /// The order a place opens in: the last one chosen at places of its kind, or its default.
+    private var rememberedSort: ResultSort {
+        guard let place else { return .name }
+        return sorts[place.sortKey] ?? place.defaultSort
     }
 
-    func item(_ id: BrowserItem.ID) -> BrowserItem? {
-        visibleItems.first { $0.id == id }
+    func setSort(_ sort: ResultSort) {
+        results.sort(by: sort)
     }
 
-    /// Double-click or Return: a folder opens in the browser, a file in its default app.
-    func open(_ ids: Set<BrowserItem.ID>) {
-        let items = ids.compactMap(item)
-        if items.count == 1, case .folder(let folder) = items[0] {
-            go(to: .folder(folder.location))
-            return
-        }
-        for case .file(let file) in items {
-            if let url = library.url(for: file) { NSWorkspace.shared.open(url) }
-        }
+    private func showResults(revealing file: Int64? = nil) {
+        guard let place, let source = place.resultSource else { return }
+        results.show(ResultQuery(source: source, sort: rememberedSort, nameFilter: filterText), revealing: file)
     }
 
-    /// Selects the files and folders in the Finder; only items on a reachable root.
-    func showInFinder(_ ids: Set<BrowserItem.ID>) {
-        let urls: [URL] = ids.compactMap(item).compactMap { item in
-            switch item {
-            case .folder(let folder): library.url(for: folder.location)
-            case .file(let file): library.url(for: file)
+    /// Typing filters after a short pause, so a query doesn't run for every keystroke.
+    private func scheduleFilter() {
+        filterTask?.cancel()
+        guard let place, place.resultSource != nil else {
+            // Typing in the overview filters the whole library.
+            if !filterText.isEmpty {
+                let text = filterText
+                go(to: .allFiles)
+                filterText = text
             }
+            return
         }
-        if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+        if filterText.isEmpty {
+            showResults()
+            return
+        }
+        filterTask = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            showResults()
+        }
+    }
+
+    /// The index changed (a scan finished, a folder was added): reload what is shown.
+    func indexChanged() async {
+        results.reload()
+        await loadSubfolders()
+    }
+
+    /// Loads the current folder's subfolders (cached by `LibraryModel` per index revision).
+    func loadSubfolders() async {
+        guard let location = currentLocation else {
+            subfolders = []
+            return
+        }
+        guard let loaded = try? await library.subfolders(of: location), location == currentLocation else { return }
+        subfolders = loaded
+    }
+
+    /// Opens files in their default apps. Many at once asks first, as the Finder does.
+    func open(_ files: [FileItem]) {
+        let urls = files.compactMap(library.url(for:))
+        guard !urls.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        if urls.count > 10 {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "Open \(urls.count) files?")
+            alert.informativeText = String(localized: "Each file opens in its default app.")
+            alert.addButton(withTitle: String(localized: "Open"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        for url in urls { NSWorkspace.shared.open(url) }
+    }
+
+    /// Opens the selection (Go ▸ Open, ⌘↓).
+    func openSelection() {
+        open(results.selectedFiles)
     }
 
     func showInFinder(_ location: FolderLocation) {
@@ -260,36 +297,33 @@ final class BrowserModel {
 
     var title: String {
         switch place {
+        case .allFiles: String(localized: "All Files")
+        case .untagged: String(localized: "Untagged")
+        case .recentlyAdded: String(localized: "Recently Added")
+        case .unavailable: String(localized: "Missing & Offline")
         case .overview, nil: library.name
         case .folder(let location): location.name ?? library.root(location.rootID)?.name ?? library.name
         }
     }
 
     var inspectorSubject: InspectorSubject {
-        switch place {
-        case nil: return .nothing
-        case .overview: return .library
-        case .folder(let location):
-            let items = selection.compactMap(item)
-            switch items.count {
-            case 0:
-                if location.isRoot, let root = library.root(location.rootID) { return .root(root) }
-                return .folder(location, parentSummary(of: location))
-            case 1:
-                switch items[0] {
-                case .file(let file): return .file(file)
-                case .folder(let folder): return .folder(folder.location, folder)
-                }
-            default:
-                let files = items.compactMap { if case .file(let file) = $0 { file } else { nil } }
-                return .multiple(folders: items.count - files.count, files: files)
-            }
+        guard let place else { return .nothing }
+        if place == .overview { return .library }
+        switch results.selection.count {
+        case 0:
+            guard let location = place.location else { return .library }
+            if location.isRoot, let root = library.root(location.rootID) { return .root(root) }
+            return .folder(location, parentSummary(of: location))
+        case 1:
+            return results.file(id: results.selection.first!).map(InspectorSubject.file) ?? .loading
+        default:
+            return .files(results.selection)
         }
     }
 
     /// The summary of a folder as its parent lists it (totals for everything below it), if cached.
     private func parentSummary(of location: FolderLocation) -> FolderSummary? {
         guard let parent = location.parent else { return nil }
-        return library.cachedContents(of: parent)?.subfolders.first { $0.location == location }
+        return library.cachedSubfolders(of: parent)?.first { $0.location == location }
     }
 }

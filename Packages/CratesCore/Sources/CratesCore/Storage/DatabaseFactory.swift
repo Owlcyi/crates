@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 
@@ -21,12 +22,44 @@ enum DatabaseFactory {
         try DatabasePool(path: url.path, configuration: configuration)
     }
 
-    /// One connection to an existing database for a short look, such as counting rows for the
-    /// library list or reading it for a backup. It leaves the journal mode alone, so unlike a pool it doesn't run GRDB's WAL
-    /// setup (which can write a temporary table). It is still not a read-only open: SQLite may create
-    /// the `-wal` and `-shm` files and checkpoint committed WAL content when the connection closes.
+    /// One read-only connection to an existing database: a short look (counting rows for the library
+    /// list, reading it for a backup) or `app.db`'s reader until its first write. It can't change the
+    /// file: no WAL setup, no checkpoint when it closes. See `prepareReadOnlyOpen`.
     static func openDatabaseForInspection(at url: URL) throws -> DatabaseQueue {
-        try DatabaseQueue(path: url.path, configuration: configuration)
+        try prepareReadOnlyOpen(url)
+        return try DatabaseQueue(path: url.path, configuration: readOnlyConfiguration)
+    }
+
+    /// Read-only connections to an existing `library.db`, for reading until the first write.
+    static func openReadOnlyLibraryDatabase(at url: URL) throws -> DatabasePool {
+        try prepareReadOnlyOpen(url)
+        return try DatabasePool(path: url.path, configuration: readOnlyConfiguration)
+    }
+
+    /// SQLite opens a WAL database read-only only if its `-wal` file exists (it creates the `-shm`
+    /// index itself). When it doesn't, an empty one is made, as any SQLite connection would make it:
+    /// an empty WAL holds no changes, so the database itself is untouched. A database in rollback
+    /// mode needs nothing. (Header bytes 18 and 19 are 2 in WAL mode.)
+    private static func prepareReadOnlyOpen(_ url: URL) throws {
+        let wal = url.path + "-wal"
+        guard !FileManager.default.fileExists(atPath: wal),
+              let handle = FileHandle(forReadingAtPath: url.path) else { return }
+        defer { try? handle.close() }
+        guard let header = try handle.read(upToCount: 20), header.count == 20,
+              header[header.startIndex + 18] == 2, header[header.startIndex + 19] == 2 else { return }
+        // O_EXCL: never replaces a `-wal` another connection created meanwhile (it may hold changes).
+        let descriptor = open(wal, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+        if descriptor >= 0 {
+            close(descriptor)
+        } else if errno != EEXIST {
+            throw CratesError.invalidInput("can't open \(url.lastPathComponent) for reading: no \(url.lastPathComponent)-wal (errno \(errno))")
+        }
+    }
+
+    private static var readOnlyConfiguration: Configuration {
+        var configuration = configuration
+        configuration.readonly = true
+        return configuration
     }
 
     static var configuration: Configuration {

@@ -13,7 +13,7 @@ public actor LibraryIndexer {
     private let pipeline: ScanPipeline
     private var scanning: Set<Int64> = []
 
-    init(database: DatabasePool) {
+    init(database: DeferredWriteDatabase) {
         pipeline = ScanPipeline(database: database)
     }
 
@@ -36,7 +36,7 @@ public actor LibraryIndexer {
 struct ScanPipeline: Sendable {
     static let progressInterval = Duration.milliseconds(100)
 
-    let database: DatabasePool
+    let database: DeferredWriteDatabase
     var walker = DirectoryWalker()
 
     @concurrent

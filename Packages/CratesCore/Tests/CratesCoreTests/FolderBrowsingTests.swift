@@ -41,6 +41,21 @@ struct FolderBrowsingTests {
         }
     }
 
+    /// `subfolders(of:)` answers the same as a full listing, without reading the files.
+    @Test func subfoldersAloneMatchTheFullListing() async throws {
+        try await ScanFixture.run { fixture in
+            for path in ["a.txt", "Photos/x.jpg", "Photos/2024/y.jpg", "Photos 2/z.jpg", "Docs/deep/er/w.pdf"] {
+                try fixture.write(path)
+            }
+            try await fixture.scan()
+            for location in [FolderLocation(rootID: fixture.rootID), FolderLocation(rootID: fixture.rootID, path: "Photos"),
+                             FolderLocation(rootID: fixture.rootID, path: "Docs/deep"), FolderLocation(rootID: fixture.rootID, path: "Nope")] {
+                let full = try await fixture.library.folderContents(of: location)
+                #expect(try await fixture.library.subfolders(of: location) == full.subfolders)
+            }
+        }
+    }
+
     /// "Photos 2", "Photos.old" and "Photos0" share the prefix "Photos" but are not inside "Photos".
     @Test func foldersWithACommonPrefixAreKeptApart() async throws {
         try await ScanFixture.run { fixture in

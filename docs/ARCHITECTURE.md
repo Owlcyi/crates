@@ -156,9 +156,11 @@ Crates/
 ├─ docs/                          ARCHITECTURE.md (this file), RECOVERY.md, S0-FEASIBILITY.md
 └─ legacy/tauri/                  Tauri reference app, frozen after S4 and kept for reference
 ```
+Added in S4: `CratesCore/Results/` (result sources compiled to SQL, result sets, paged rows), `CratesCore/Thumbnails/`
+(`ThumbnailService`, disk cache) and `App/Results/` (the reusable grid, list, Quick Look and status bar).
 Planned additions, created with their milestone (empty placeholder folders are not committed):
-`CratesCore/Query/` (S6: AST, parser, SQL compiler, result sets), `CratesCore/Tags/` (S5: `TagGraph`, closure maintenance),
-`CratesCore/Thumbnails/` (S4: `ThumbnailService`, caches), `CratesCore/FileOps/` (S9: confirmed operations, op log),
+`CratesCore/Query/` (S6: AST, parser, SQL compiler), `CratesCore/Tags/` (S5: `TagGraph`, closure maintenance),
+`CratesCore/FileOps/` (S9: confirmed operations, op log),
 `Volumes/VolumeMonitor` and `Indexing/FSEventWatcher` (S9), app-level tests in a root `Tests/` folder, and entitlements in
 `Resources/`. SwiftPM requires a package's tests to live inside the package, which is why package tests
 and future app tests are in different folders.
@@ -175,8 +177,11 @@ Concurrency, as implemented:
   `AsyncStream`.
 - Swift 6 language mode throughout.
 
-Planned (S4–S9): `ThumbnailService`, `VolumeMonitor`, `FSEventWatcher` and `TagGraph` actors, and live UI updates through
-GRDB `ValueObservation`.
+- **Thumbnails (S4):** `ThumbnailService` is a `Sendable` final class (locks, no actor hop per cell): an `NSCache` lookup is
+  synchronous for scrolling, generation runs on Quick Look's queues behind an `AsyncLimiter` (6 in flight, newest first,
+  cancellable), and disk reads and writes run off the main actor.
+
+Planned (S5–S11): `VolumeMonitor`, `FSEventWatcher` and `TagGraph` actors, and live UI updates through GRDB `ValueObservation`.
 
 Platform: macOS 15 or later. Developer ID distribution, not sandboxed. Every root stores a bookmark (S2); a sandboxed build
 would make it security-scoped.
@@ -188,13 +193,20 @@ Development needs Xcode; the Command Line Tools lack the SwiftUI macro plugins (
   app.db                         # list of libraries, prefs
   libraries/<library-uuid>/
     library.db                   # all metadata (+ FTS5 tables)
-    thumbs/ab/cd/<key>.jpg|png   # thumbnail cache (written by the legacy app; Crates from S4)
+    thumbs/ab/cd/<key>.jpg|png   # thumbnail cache of the legacy app (Crates does not use it; see §2.8)
     backups/library-YYYYMMDD-HHMMSSZ.db   # verified copies, made before Crates writes (see S2 notes)
   backups/app-YYYYMMDD-HHMMSSZ.db         # the same for app.db
 ```
 The data folder stays `dev.filelibrary.desktop/` so the Swift app finds libraries created by the Tauri app; the bundle identifier
-is `dev.filelibrary.crates` (S2), and the folder is named explicitly in code rather than derived from it. A library has
+is `dev.filelibrary.crates` (S2; development builds use `dev.filelibrary.crates.dev`), and the folder is named explicitly in
+code rather than derived from it. Only a Distribution build opens it by default (see
+[Release-launch safety](#release-launch-safety-2026-12-17)); development builds need `-CratesDataDirectory`. A library has
 **N roots** (folders, possibly on different volumes). Optional later: "portable library" mode that stores `library.db` on the drive itself.
+
+Crates' own thumbnail cache (S4) is a cache, not library data, so it lives in the user's Caches folder:
+`~/Library/Caches/dev.filelibrary.crates/Thumbnails/<library-uuid>/ab/cd/<key>.thumb` (development builds with
+`-CratesDataDirectory` use `<data folder>/Caches/Thumbnails/<library-uuid>/`; a development build without it opens nothing).
+Deleting it loses nothing but time.
 
 ### 2.4 Schema
 The schema is the append-only migration files in `CratesCore/Storage/Migrations/` (`app-NNNN.sql`, `library-NNNN.sql`;
@@ -374,7 +386,22 @@ Performance target: < 50 ms for typical queries on 250k files on an M-series Mac
 (`ScanBenchmarkTests`); query benchmarks will join them.
 
 ### 2.8 Thumbnails and previews
-*Planned (S4, S8). The design is backed by S0 measurements.*
+*S4 implements generation, both caches, Quick Look (panel) and the inspector preview; richer previews are S8. Where S4 differs
+from the plan below it says so in **bold**; see the [S4 notes](#s4-notes-2026-12-14).*
+
+**As built (S4, approved deviation):** the cache is **independent of the database**: no rows in the legacy `thumbs` table and
+no files in the library's `thumbs/` folder. A memory `NSCache` (256 MB cost limit) sits over a disk cache of files named by
+the key below, evicted least recently used by file modification date (touched on every read) under a **2 GB budget per
+library**, checked when the library opens and every 2 000 writes. Requests ask for the `.thumbnail` representation only (the
+cell shows the Finder icon until it arrives). Size classes are 256, 512 and 1 024 px, chosen from the cell's pixel size;
+making the cells bigger asks visible cells for the larger class (the current picture stays until the sharper one
+arrives), making them smaller asks for nothing. Only one negative answer is remembered: Quick Look has no thumbnail for
+the file's type, stored as an empty `.unavailable` marker keyed without the size class (no thumbnail at one size means
+none at any), and retried when the file changes or the generator version does. A failure that may pass is never
+remembered and is retried on the next request: Crates can't open the file (no permission, privacy protection, gone; a
+read-only `open` and `close`, nothing read), or Quick Look fails in any other way, including generation failures caused by
+a file or permission error. Reasons: the cache never writes to `library.db` (no backups, migrations or writer contention for a cache),
+the legacy app keeps reading its own table unchanged, and the whole cache can be deleted safely.
 
 **Generation:** `QLThumbnailGenerator` covers images (including HEIC/RAW), PDF, video, Office/iWork, fonts, 3D and any type with an
 installed Quick Look extension. Requests ask for all representation types, so a cell shows the type icon at once (0.1–0.3 ms in S0)
@@ -384,7 +411,7 @@ scroll away are cancelled. Fallback: the Finder icon.
 **Size classes:** grid = 2× the cell size in pixels (about 288×240 px, about 270 KB decoded); large = 1280 px for the inspector.
 (S0: 512 px grid thumbnails decode to about 1 MB each.)
 
-**Cache:** memory `NSCache` of decoded `CGImage`s (budget about 256 MB), then disk `thumbs/ab/cd/<key>.jpg|png`, where
+**Cache (original plan):** memory `NSCache` of decoded `CGImage`s (budget about 256 MB), then disk `thumbs/ab/cd/<key>.jpg|png`, where
 `key = SHA-256(file_id, size, mtime, size_class, generator_version)`. Disk hits are decoded off the main thread
 (`kCGImageSourceShouldCacheImmediately`; 0.5 ms p50). The `thumbs` table tracks bytes and last use for per-file LRU eviction under
 a user budget (default 2 GB). Failures are recorded with the generator version, so an upgrade retries them.
@@ -393,11 +420,11 @@ a user budget (default 2 GB). Failures are recorded with the generator version, 
 and plain text or Markdown rendered natively.
 
 ### 2.9 User interface
-*Today (S3): one window per library with a sidebar (library switcher, overview, lazy folder tree), a library overview, a
-folder browser (SwiftUI `Table` of subfolders and files, sortable, filtered by the toolbar search field), an inspector, a
-library picker, and menus; see the S3 notes. The grid, `NSTableView` list, thumbnails and tag tree below are the target
-design (S4–S5); S4 replaces the S3 table with the reusable [results component](#results-component-s4-requirement). The tag-first sidebar and the tagging workflow are
-described in [Experience](#experience).*
+*Today (S4): one window per library with a sidebar (library switcher; Library: All Files, Untagged, Recently Added, Missing
+& Offline; Locations: the folder tree), the reusable results component (grid and list, thumbnails, Quick Look, drag out)
+for every place, a library overview, an inspector with a preview, a library picker, and menus; see the S3 and
+[S4 notes](#s4-notes-2026-12-14). Justified rows, the tag tree and tag entry are still to come (S5). The tag-first sidebar
+and the tagging workflow are described in [Experience](#experience).*
 
 - **Window:** `NavigationSplitView` (sidebar, content, `.inspector`), unified toolbar, `.searchable` with tokens, commands and menus.
 - **Grid:** `NSCollectionView` in `NSViewRepresentable` with a custom O(1) layout (uniform grid; justified rows from stored aspect ratios).
@@ -416,6 +443,10 @@ described in [Experience](#experience).*
 - Nothing is written into user folders unless "portable library" mode or beside-file sidecars are explicitly enabled.
 - `library.db` and `app.db` are backed up before Crates first writes to them, then at most once a day (verified copies, never
   overwritten or deleted by Crates; implemented in S2). Restore procedure: [RECOVERY.md](RECOVERY.md).
+- Opening only reads (since 2026-12-17): `app.db` and `library.db` are opened through read-only connections, and backed up,
+  opened for writing and (a library) recorded as opened at their first change; a schema migration is such a change.
+- Only a Distribution build defaults to the real data folder; development builds (Debug, Release) need
+  `-CratesDataDirectory` and have their own bundle identifier. See [Release-launch safety](#release-launch-safety-2026-12-17).
 
 ### 2.11 Dependencies
 Used today: SwiftUI, Foundation, UniformTypeIdentifiers, os (logging) and **GRDB** (MIT), the only third-party dependency.
@@ -444,6 +475,7 @@ S4–S11 plan (folder-first, M2–M9 parity) is superseded and stays in git hist
 | **S1** ✅ | Core foundation | `CratesCore` package, GRDB pool, `.sql` migrations + parity test, `LibraryRegistry`, models, ported tests (CI not set up yet) | Swift opens, creates and lists libraries that the Tauri app can also open |
 | **S2** ✅ | Volumes, scanner, relink, backups | Volume identity, bookmarks, getattrlistbulk walker, byte-exact paths, change detection, relink planner, verified backups, benchmarks | Parity: identical rows to Rust on generated fixtures; benchmarks recorded (see S2 notes) |
 | **S3** ✅ | App shell and navigation | NavigationSplitView, sidebar with library switcher and folder tree, overview, folder browser, inspector, library picker, menus, back/forward | One window to create a library, add folders, watch them scan and browse what was indexed (see S3 notes) |
+| **S4** | Visual results | See the [revised roadmap](#revised-roadmap-d10) | Implemented; awaiting review (see S4 notes) |
 
 ### 3.3 Rules while both apps exist
 - Each milestone starts only after the previous one has been reviewed.
@@ -494,7 +526,8 @@ S4–S11 plan (folder-first, M2–M9 parity) is superseded and stays in git hist
    unreadable or emptied `library.db` instead of recreating an empty library, which the Tauri app would do.
 3. **Per-connection settings are set on every connection** through GRDB's `prepareDatabase`, because GRDB itself sets
    `synchronous` only on the WAL writer and gives pool readers a 10 s busy timeout.
-4. **Debug builds never use the default data location**: they need `-CratesDataDirectory`.
+4. **Debug builds never use the default data location**: they need `-CratesDataDirectory`. (Since 2026-12-17 this holds
+   for every development build, Release included; only Distribution builds use the default location.)
 5. **Library names are limited to 120 Unicode scalars**, as Rust counts `chars()`, not 120 grapheme clusters.
 6. **Fixture:** `Packages/CratesCore/Tests/CratesCoreTests/Fixtures/tauri-v2` was written by the legacy core itself (via `Tools/legacy-check`)
    from generated files, then anonymised and vacuumed.
@@ -635,6 +668,220 @@ SQLite itself (Apple's system build vs the bundled build in rusqlite).
 Thumbnails, grid view, Quick Look, tags, collections, fields, library-wide search and sorting by more than one key (S4–S7).
 The S3 folder table is a SwiftUI `Table` over one folder's direct contents; S4 replaces it with the `NSTableView` list and
 `NSCollectionView` grid over result sets, which scale to whole libraries.
+
+## S4 notes (2026-12-14)
+*Implemented and in review. It follows the [results component](#results-component-s4-requirement) design; the type the
+design calls `ResultsController` is `ResultsModel`.*
+
+### What the window shows
+- **Sidebar:** the library switcher (its menu also opens Library Overview); **Library**: All Files (with its count), Untagged,
+  Recently Added (added in the last 30 days, counted from the start of today), Missing & Offline (with a count when any
+  file is missing or offline); **Locations**: the roots and their subfolder trees. A new window opens All Files.
+- **Every place shows the same results view**, as a grid or a list (⌘1 / ⌘2, toolbar picker; the choice and the thumbnail
+  size are remembered). Each place has its own empty state: "No Folders Yet", "No Files Yet", "No Untagged Files",
+  "Nothing Added Recently", "Every File Is Available", "Not Scanned Yet", "No Files Here", and "No Results for …" for
+  the filter.
+- **Grid:** thumbnails with the Finder icon until they arrive, the name under each one (an accent capsule when selected), and a
+  badge on offline and missing files (their cached thumbnail is still shown). Thumbnail size: View ▸ Bigger / Smaller (⌘+ /
+  ⌘−), the slider in the status bar, or pinch.
+- **List:** Name (with a small thumbnail), Date Modified, Size, Kind and Date Added; clicking a header sorts in SQL;
+  column widths and order are remembered.
+- **Folders:** a strip of the folder's subfolders above the results (click to go in), the folder's files in the results, and a
+  path bar in the status bar (each ancestor is a button).
+- **Sort** (toolbar menu and View ▸ Sort By): name, kind, size, date modified, date added, ascending or descending,
+  remembered per kind of place (folders, All Files, Recently Added and so on). **Filter by Name** (⌘F) narrows any place;
+  typed in the overview, it filters All Files. There is one search field for the whole window (see the bugs below).
+- **Actions, the same in grid and list:** Return or ⌘↓ or double-click opens (asking first above 10 files); Space or ⌘Y toggles
+  Quick Look, which follows the selection; arrow keys move the selection; ⌘A selects all; the context menu has Open, Quick Look,
+  Show in Finder and the place's own items (Show in Enclosing Folder from library places); dragging out offers **copy only**,
+  so a drag can never move or delete an original.
+- **Status bar:** the count, "N of M selected", and the folder path bar where there is one.
+- **Inspector:** a medium thumbnail above the file's details, Open and Show in Enclosing Folder; for several files, their
+  count and total size (computed in SQL).
+
+### How it is built
+- **Sources to ids (CratesCore).** `ResultQuery(source:sort:nameFilter:)` → `ResultQueryCompiler` → one parameterised SQL
+  query returning the ordered file ids → `ResultSet`. Sources: `.allFiles`, `.untagged`, `.recentlyAdded(since:)`,
+  `.unavailable`, `.folder(FolderLocation)`, `.files([Int64])`; S5–S7 add tag, query and collection sources without changes
+  to the views. Ignored files never appear. A folder is a byte range on `rel_path` plus "no further `/`", answered from the
+  `(root_id, rel_path)` index.
+- **Index-only fast path.** All Files without a filter, and Recently Added sorted by date added, are read by scanning a
+  covering index (`files_by_name`, `files_by_mtime`, `files_by_added`, `files_by_size`) and leaving out the ignored files. A
+  test checks that it returns exactly what the general query returns for every source and sort.
+- **Name sorting is case-insensitive** (`COLLATE NOCASE`, then id), not Finder's numeric order (**approved deviation**):
+  `localizedStandardCompare` over 250 000 names takes 841 ms against 13 ms. Finder-style sorting can be reconsidered later
+  (an ICU collation or a stored sort key).
+- **Name filter:** three or more characters use the existing trigram `fts_names` index, shorter text uses `LIKE`. Both the
+  NFC and the NFD form of the text are matched (by bytes, so canonically equal strings are not merged), so a name typed on a
+  keyboard finds names written by older file systems.
+- **Rows are loaded in pages** of 200 by id (`json_each`), up to 120 pages kept (24 000 rows), least recently used dropped. The
+  views ask for rows as they scroll and prefetch ahead; a reload changes a generation number, so late pages from an old
+  result set are ignored. Selection is a set of file ids, so it survives re-sorting, switching between grid and list, and a
+  rescan; the rows of a selection (up to 20 000) are fetched for Quick Look, dragging and the inspector.
+- **Views (App/Results):** `ResultsGridView` is an `NSCollectionView` with `ResultsGridLayout`, a uniform grid that computes
+  any item's frame in O(1); cells are layer-backed AppKit views. `ResultsListView` is a view-based `NSTableView`. Both use
+  `ResultsInteraction` (drag, menu) and `ResultsQuickLook` (the `QLPreviewPanel` data source), and know nothing about
+  folders, tags or navigation: the place supplies its empty state, its menu items and what Open does through
+  `ResultsActions`. `BrowserModel` maps sidebar places to sources and sort orders.
+- **Thumbnails:** see §2.8 (approved deviation: a cache of its own, not the `thumbs` table). Keys are
+  SHA-256 of file id, size, modification time, size class and generator version, so an edited file gets a new thumbnail;
+  offline files show what was cached. Only "this type has no thumbnail" is cached as a failure (see §2.8); Quick Look's
+  errors were measured on scratch files to tell it apart from a permission error, which looks the same at the top level
+  (`QLThumbnailError.generationFailed`) but carries `EACCES` underneath.
+- **Original files are never written:** thumbnails are read through Quick Look, opening goes through `NSWorkspace`, and
+  drags offer copy only. Tests check that a file's bytes and modification date are unchanged after generating its thumbnail.
+
+### Measurements
+Query timings come from the opt-in `ResultBenchmarkTests` (release build, Apple silicon, 250 000 generated files in about
+1 000 folders; 200 tags and 308 333 assignments; 16 667 files untagged):
+
+| Result set | Median |
+|---|---|
+| All Files by name / date modified / date added / size (index scan) | 13 / 12 / 12 / 12 ms |
+| All Files by kind (general plan) | 97 ms |
+| Untagged (16 667 files), any sort | 34–38 ms |
+| Recently Added (all 250 000 here) by date added / modified / size / name | 14 / 65 / 49 / 136 ms |
+| Folder of 12 000 files / of 300 files | 5 ms / 0.1 ms |
+| Fixed list of 10 000 ids | 9–11 ms |
+| Filter "IMG_0" (2 500 matches) / "summit-0" / "e" (151 974 matches, `LIKE`) | 0.7 / 5 / 47 ms |
+| Page of 200 rows by id | about 0.4 ms (100: 0.2 ms, 1 000: 2.0 ms) |
+| Total size of 250 000 ids (inspector) | 75 ms |
+
+Scrolling comes from the app's benchmark (`-CratesBenchmark <output.json>`, `App/Support/ResultsBenchmark.swift`): a
+display link scrolls All Files (250 000 results) in the grid at 2 000 pt/s for 8 s and 20 000 pt/s for 5 s, switches to
+the list, scrolls it the same way (6 s and 4 s), then jumps to 25/50/75/100/0 % of the list. Release build, the default
+1 180 × 740 window with the inspector open (3 grid columns at the default 150 pt, 14.3 M pt of content; list 6.0 M pt),
+60 Hz display, nobody using the Mac (each run started after 2 minutes without input, which was checked again at the end).
+"Cold" starts with an empty thumbnail cache; "warm" reuses the disk cache of the run before; the memory cache always
+starts empty. "Work" is the main-thread time of one scroll step including layout and cell configuration; a hitch is a
+frame over 25 ms.
+
+| Phase | Frame p50 / p95 / max (ms) | Work p50 / p95 / max (ms) | Hitches | CPU |
+|---|---|---|---|---|
+| Grid 2 000 pt/s, cold | 16.7 / 16.7 / 16.8 | 0.3 / 1.1 / 2.2 | 0 | 28 % |
+| Grid 20 000 pt/s, cold | 16.7 / 16.7 / 16.8 | 1.4 / 1.5 / 1.7 | 0 | 135 % |
+| Grid 2 000 pt/s, warm (two runs) | 16.7 / 16.7 / 49–56 | 0.5 / 2.0–2.2 / 5.9–7.2 | 1–2 | 31–32 % |
+| Grid 20 000 pt/s, warm (two runs) | 16.7 / 16.7 / 16.8 | 1.2–1.4 / 1.4–1.6 / 2.7 | 0 | 83–114 % |
+| List 2 000 pt/s (three runs) | 16.7 / 16.7 / 99–123 | 1.3 / 2.2 / 8.5–9.3 | 1–2 | 40–42 % |
+| List 20 000 pt/s (three runs) | 16.7 / 16.7 / 16.8 | 4.9 / 5.5–5.7 / 6.5–10.4 | 0 | 68–71 % |
+
+- **Thumbnails:** each run makes 2 037 requests (every cell shown). Cold: 1 590 generated, 447 cancelled (scrolled away
+  before their turn), 0 failed. Warm after the cold run: 1 590 disk hits (78 %) and the 447 generated then; the run after
+  that: 2 037 disk hits (100 %). A further 361–365 lookups per run were memory hits. 2 037 cached thumbnails take 220 MB on
+  disk (about 108 KB each: a 150 pt cell on a Retina display uses the 512 px size class). At that size the 2 GB budget
+  holds about 19 000 thumbnails, so on a 250 000-file library browsed end to end the least recently used are evicted and
+  regenerated when shown again.
+- **Memory** (physical footprint): 108–118 MB when the benchmark starts; peak 651 MB cold, 434 MB and 374 MB warm. The
+  decoded-thumbnail cache is limited to 256 MB; the rest of the cold peak is Quick Look's generation.
+- **Jumps** in the list (25–100 % and back to the top) show the new position on the first or second frame (17–33 ms).
+- The list's 1–2 hitches per steady run are long frames (99–123 ms) that the benchmark doesn't attribute; the fling phase
+  that follows has none.
+- **Not measured:** 120 Hz displays, a full-screen window, other grid sizes, the list's thumbnails (it shows cached ones
+  only), and libraries on external or network drives.
+
+**Bugs found during verification, all fixed:**
+- The grid stopped adding cells after the first screen: the collection view removed its own key-window observers with
+  `removeObserver(self)`, which also removed NSCollectionView's observation of its clip view. The scrolling numbers above
+  were measured after the fix; the S0 spike measured frame times without counting the cells created, which this
+  benchmark now does.
+- The list crashed in a fast scroll when a page loaded entirely outside the visible rows.
+- A Release launch could show "Can't Read Library": the window's loading task was cancelled while the library opened and
+  the cancellation was kept as a failure. Loading now runs in its own task.
+- Opening a folder from All Files crashed: each place had its own `.searchable`, and SwiftUI added the new toolbar search
+  item before removing the old one, which NSToolbar refuses. There is now one search field on the window.
+- ⌘Y showed "No items selected" when the results view didn't have focus (after switching grid and list); the view now
+  takes focus before the panel opens.
+- The subfolder strip took half the window's height (a horizontal scroll view is greedy); it now takes only its own.
+
+**Fixed after the final review (2026-12-17):**
+- **Thumbnail failures that may pass were remembered for good.** Every Quick Look failure wrote a `.none` marker, so a
+  permission denial (or any passing error) hid the file's thumbnail until the file changed. On the 2026-12-14 incident
+  library, 98 of the 1 572 markers were for `.js` and `.json` files, which do have thumbnails when readable. Now only
+  "no thumbnail for this type" is remembered (`.unavailable`, any size); everything else is retried. `.none` markers from
+  earlier builds are ignored, not deleted (they are empty and age out with the cache). Tests: a type without a thumbnail
+  is asked once and remembered at every size and across launches; a file without read permission leaves nothing behind
+  and gets its thumbnail once readable; a passing failure is retried until it succeeds; Quick Look's measured errors are
+  read correctly; old markers are ignored; the large size class gives a sharper picture than the medium one.
+- **Thumbnails stayed blurry after zooming in.** Visible grid cells kept their 512 px picture when the cells grew past
+  the 1 024 px threshold; they now ask for the larger size (a request still on its way for the smaller size is
+  cancelled), keep showing the current picture until the new one arrives, and never ask again when the cells shrink.
+- **The Sort menus could show a stale order** after sorting by a list column header: they read the remembered order of
+  the place, which SwiftUI didn't observe. They now read the order of the results' current query.
+
+### Release-launch safety (2026-12-17)
+**The problem.** Until 2026-12-17 any launch of a Release build without `-CratesDataDirectory` opened the real data folder
+(`~/Library/Application Support/dev.filelibrary.desktop/`): a double-click on a locally built app, Xcode's Run with a
+Release scheme, window restoration at login, and the crash dialog's **Reopen**, which relaunches without the original
+arguments. And opening wrote: backups of both databases, GRDB's WAL setup and the library's last-opened time, before the
+user did anything. That is how the 2026-12-14 incident happened: a Release test instance started on scratch data crashed (a
+bug fixed since), was relaunched by "Reopen" (launched by launchd, no arguments), opened the real libraries and crashed
+again 14 seconds later. Analysis of copies found no damage: in `app.db`, GRDB's create-and-drop of a scratch table and the
+library's last-opened time; in `library.db`, only that create-and-drop (its contents dump byte for byte the same as the
+backup's); integrity checks passed; Crates' own backups of both databases and an empty-marker thumbnail cache were created.
+
+**The safeguard (implemented):**
+1. **Only a Distribution build may default to the real folder.** A third build configuration, **Distribution** (a copy
+   of Release, used by Product ▸ Archive), sets the Swift condition `CRATES_DISTRIBUTION`. Debug and Release are
+   development builds: without `-CratesDataDirectory` they open nothing and show "Development builds only use a data
+   folder passed with -CratesDataDirectory". The rule is `DataLocations` in CratesCore (tested in `DataLocationsTests`);
+   caches follow it (inside the given data folder, or the app's Caches folder for Distribution only).
+   `-CratesOpenLibrary` works in both development configurations.
+2. **Development builds have their own identity:** bundle identifier `dev.filelibrary.crates.dev`, display name
+   "Crates Dev". Their saved windows, crash relaunches, preferences and caches stay apart from the shipping app's
+   (`dev.filelibrary.crates`, "Crates").
+3. **Opening only reads.** `app.db` and every `library.db` are opened through read-only SQLite connections
+   (`DeferredWriteDatabase`), which can't change the file, not even by a checkpoint when they close. The first write opens
+   the writer: backup first, then the connection that can write (GRDB's WAL setup), the migrations, and for a library
+   the last-opened time. A schema older than this version supports is migrated (so backed up and recorded) at once,
+   since a migration is a change. If the backup fails, that first change fails before writing and the next one tries
+   again. SQLite opens a WAL database read-only only when its `-wal` file exists, so a missing one is created empty
+   (exclusively, never replacing one another connection made); an empty WAL holds no changes. "Last opened" now means
+   "last changed by Crates", so merely viewing a library no longer moves it to the top of the picker.
+
+**Tests:** `DataLocationsTests`; `openingATauriLibraryChangesNothing` (both databases byte for byte, no backup, no time);
+`theFirstChangeToATauriLibraryBacksUpWhatRustWrote`; `reopeningTheRegistryWritesNothingUntilItsFirstChange`;
+`aFailedBackupStopsTheFirstChangeBeforeAnyWrite`; `openingAndReadingWriteNothingEvenWithChangesInTheWAL` (the incident
+replayed: committed changes still in both `-wal` files; opening, reading and listing leave every byte of the four files
+as it was and see the changes); `theFirstChangeRecordsTheTimeAndUnknownIdsAreNotFound`; and the existing backup-before-
+migration tests, unchanged.
+
+**Launch verification** (clean builds of all three configurations, started after 2 minutes without input, each under a
+scratch home through `CFFIXED_USER_HOME`, so even a mistake could only reach scratch files):
+- Debug and Release, started with **no arguments** (as "Reopen" starts them): both showed the refusal, and nothing at all
+  was created in the scratch home.
+- Release with `-CratesDataDirectory '~/honor-check'` created its registry inside the scratch home, which showed that
+  the signed app honours the scratch home, so the Distribution check below was safe.
+- Distribution, with a copy of the Tauri fixture as its "real" folder inside the scratch home: it opened that folder
+  and every database file stayed byte for byte the same; the only new files were empty `-wal` files and the `-shm`
+  indexes, and no backup was made. macOS restored a window from the shipping identifier's saved state left by earlier
+  test builds (window state ignores `CFFIXED_USER_HOME`), which is exactly what the separate development identifier
+  now prevents; the window showed "Library not found".
+- The real data folder's files, sizes, modification times and backups were the same before and after.
+
+### Not in S4 (by design or deferred)
+- Tags, tag sources and tag assignment (S5); library-wide search with tokens (S6); collections (S7).
+- Justified rows (the grid is uniform), richer previews in the inspector (PDFKit, AVKit, text; S8).
+- Subfolders are shown in a strip above the results, not as items in the grid or list.
+- Quick Look and dragging of a selection larger than 20 000 files include only the rows already loaded.
+- Recently Added sorted by anything but date added, and any sort by kind, use the general plan (50–140 ms at 250 000).
+- The app still has no test target; the results views were verified by hand (scripted input on scratch libraries, see
+  below) and with the benchmark harness.
+- `ResultsCollectionView` overrides `mouseDown:` (double-click to open), so AppKit turns off NSCollectionView's gesture
+  recognizers and uses its older event handling; selection and dragging were verified to work this way.
+
+### Interactive verification
+Done on scratch libraries with the Release and Debug builds, by synthetic keyboard and mouse input that only acted while
+Crates was frontmost and the pointer hadn't moved since the last step:
+grid ↔ list keeps a two-file selection (⌘1/⌘2); arrows and ⇧-arrows move and extend the selection; Return, ⌘↓ and
+double-click open the file in its default app; selecting 14 files and pressing Return asks first ("Open 14 files?") and
+Cancel opens nothing; Space and ⌘Y open and close Quick Look in the grid and in the list, and arrow keys move its preview;
+the subfolder strip and the path bar navigate; the sidebar tree reveals the current folder; Untagged, Recently Added,
+Missing & Offline, "No Folders Yet", "No Files Here" and "No Results" show their empty states; deleted files appear in
+Missing & Offline with their cached thumbnails and a badge after a rescan; dragging a photo onto a Finder window on the
+same volume (where Finder's default is to move) copied it, and every original's SHA-256, size and modification date were
+unchanged afterwards. The 2 GB disk budget is tested at full size (`theDefaultBudgetKeepsTheCacheUnderTwoGigabytes`:
+2.25 GB of entries trimmed to exactly 2 GB, oldest first). To reach the Untagged and Recently Added empty states before S5 can tag files,
+the scratch library's files were tagged and their added dates moved back 60 days directly in its database.
 
 ## Product direction: tag-first discovery (approved 2026-12-14)
 *Status: approved 2026-12-14, with the amendments recorded in [Decisions](#decisions-approved-2026-12-14) (D3, D5, D7) and the
@@ -875,7 +1122,7 @@ Approved; replaces the original S4–S11 in §3.2.
 
 | # | Milestone | Scope | Done when |
 |---|---|---|---|
-| **S4** | Visual results | The reusable [results component](#results-component-s4-requirement): `ResultSource` (folder, All Files, Untagged, Missing & Offline; fixed id lists) → `ResultSet` of file ids → paged row loading; `NSCollectionView` grid; `NSTableView` list; `ThumbnailService` (Quick Look thumbnails, memory + disk cache); Quick Look on Space; inspector preview; drag out; sidebar restructured into Library and Locations, both opening the grid. Afterwards the legacy app is frozen (D3) | All Files at 250 k scrolls smoothly; offline files show cached thumbnails; the grid and list contain no folder- or tag-specific code |
+| **S4** (implemented, in review) | Visual results | The reusable [results component](#results-component-s4-requirement): `ResultSource` (folder, All Files, Untagged, Missing & Offline; fixed id lists) → `ResultSet` of file ids → paged row loading; `NSCollectionView` grid; `NSTableView` list; `ThumbnailService` (Quick Look thumbnails, memory + disk cache); Quick Look on Space; inspector preview; drag out; sidebar restructured into Library and Locations, both opening the grid. Afterwards the legacy app is frozen (D3) | All Files at 250 k scrolls smoothly; offline files show cached thumbnails; the grid and list contain no folder- or tag-specific code |
 | **S5** | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
 | **S6** | Tag search and filters | Full `Query` AST, compiler, text syntax parser; search tokens; All/Any/Exclude; kind, extension, location, status, size, date and name filters; live results (GRDB `ValueObservation`); query benchmarks in the test suite | The D11 targets hold at 250 k files |
 | **S7** | Collections and saved searches | Manual collections (ordered, nested); smart collections = saved `Query`; sidebar Collections section | A search saved as a smart collection round-trips exactly |

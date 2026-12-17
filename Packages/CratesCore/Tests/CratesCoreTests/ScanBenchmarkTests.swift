@@ -46,7 +46,7 @@ struct ScanBenchmarkTests {
             print("BENCH detect (empty index): \(clock.now - start)")
 
             start = clock.now
-            try await IndexWriter(database: pool).apply(plan, rootID: root.id)
+            try await IndexWriter(database: DeferredWriteDatabase(writable: pool)).apply(plan, rootID: root.id)
             print("BENCH write \(plan.additions.count) additions: \(clock.now - start)")
 
             start = clock.now

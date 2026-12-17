@@ -10,7 +10,7 @@ import GRDB
 struct IndexWriter: Sendable {
     static let batchSize = 2_000
 
-    let database: DatabasePool
+    let database: DeferredWriteDatabase
     var classifier = FileClassifier()
 
     /// Applies `plan`. `onBatch` reports how many files each committed transaction covered.

@@ -160,18 +160,90 @@ struct DatabaseBackupTests {
 
     // MARK: The registry backs up before writing
 
-    @Test func reopeningTheRegistryBacksUpAppDatabaseFirst() async throws {
+    /// Reopening the registry only reads `app.db`; its first change backs it up first.
+    @Test func reopeningTheRegistryWritesNothingUntilItsFirstChange() async throws {
         try await withTemporaryFolder { folder in
             let backups = folder.appending(path: "backups")
-            _ = try LibraryRegistry(dataDirectory: folder).createLibrary(named: "Photos")
+            let appURL = folder.appending(path: "app.db")
+            let library = try LibraryRegistry(dataDirectory: folder).createLibrary(named: "Photos")
             #expect(DatabaseBackup.backups(in: backups, prefix: "app").isEmpty) // a new app.db has nothing to lose
+            let before = try DatabaseSnapshot(appURL)
 
             let registry = try LibraryRegistry(dataDirectory: folder)
+            _ = try registry.listLibraries()
+            #expect(try DatabaseSnapshot(appURL) == before)
+            #expect(!FileManager.default.fileExists(atPath: backups.path))
+
+            try registry.renameLibrary(id: library.id, to: "Pictures")
             let appBackups = DatabaseBackup.backups(in: backups, prefix: "app")
             try #require(appBackups.count == 1)
             let names = try DatabaseQueue(path: appBackups[0].path).read { try String.fetchAll($0, sql: "SELECT name FROM libraries") }
             #expect(names == ["Photos"])
-            _ = registry
+            #expect(try registry.listLibraries().libraries.map(\.name) == ["Pictures"])
+        }
+    }
+
+    /// A library at the current schema opens even when no backup could be made, since opening
+    /// writes nothing; its first change then fails before writing, and succeeds once a backup can be made.
+    @Test func aFailedBackupStopsTheFirstChangeBeforeAnyWrite() async throws {
+        try await withTemporaryFolder { folder in
+            let registry = try LibraryRegistry(dataDirectory: folder)
+            let created = try registry.createLibrary(named: "Current")
+            let databaseURL = registry.libraryDatabaseURL(for: created.id)
+            let backups = registry.libraryDirectory(for: created.id).appending(path: "backups")
+            try Data().write(to: backups) // a file where the folder should be: every backup fails
+            let before = try DatabaseSnapshot(databaseURL)
+
+            let library = try registry.openLibrary(id: created.id)
+            let content = folder.appending(path: "libraries", directoryHint: .isDirectory)
+            await #expect {
+                _ = try await library.addRoot(at: content)
+            } throws: { error in
+                guard case CratesError.backupFailed = error else { return false }
+                return true
+            }
+            let after = try DatabaseSnapshot(databaseURL)
+            #expect(after.schema == before.schema && after.rows == before.rows)
+            #expect(try registry.listLibraries().libraries.first?.lastOpenedAt == nil)
+
+            try FileManager.default.removeItem(at: backups)
+            _ = try await library.addRoot(at: content)
+            #expect(DatabaseBackup.backups(in: backups, prefix: "library").count == 1)
+            #expect(try await library.roots().count == 1)
+        }
+    }
+
+    /// The 2026-12-14 incident, replayed on a copy: a library whose `-wal` still holds committed
+    /// changes. Opening it, reading it and listing the libraries leave every byte of `app.db`,
+    /// `library.db` and both `-wal` files as they were, write no backup, and see the changes.
+    @Test func openingAndReadingWriteNothingEvenWithChangesInTheWAL() async throws {
+        try await withTemporaryFolder { folder in
+            let source = folder.appending(path: "source", directoryHint: .isDirectory)
+            let registry = try LibraryRegistry(dataDirectory: source)
+            let created = try registry.createLibrary(named: "Busy")
+            let library = try registry.openLibrary(id: created.id)
+            _ = try await library.addRoot(at: folder)
+            // Copied while the writer is open, so committed changes are still in the -wal files.
+            let copy = folder.appending(path: "copy", directoryHint: .isDirectory)
+            try FileManager.default.copyItem(at: source, to: copy)
+            try? FileManager.default.removeItem(at: copy.appending(path: "backups"))
+            try? FileManager.default.removeItem(at: copy.appending(path: "libraries/\(created.id.storageString)/backups"))
+            let files = ["app.db", "app.db-wal", "libraries/\(created.id.storageString)/library.db",
+                         "libraries/\(created.id.storageString)/library.db-wal"].map { copy.appending(path: $0) }
+            let walSize = try #require(try files[3].resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            #expect(walSize > 0)
+            let before = try files.map { try Data(contentsOf: $0) }
+
+            let reopened = try LibraryRegistry(dataDirectory: copy)
+            let listed = try reopened.listLibraries().libraries
+            let opened = try reopened.openLibrary(id: created.id)
+            #expect(try await opened.roots().count == 1) // the change in the WAL is seen
+            _ = try await opened.statistics()
+            #expect(listed.first?.lastOpenedAt == opened.summary.lastOpenedAt)
+
+            #expect(try files.map { try Data(contentsOf: $0) } == before)
+            #expect(!FileManager.default.fileExists(atPath: copy.appending(path: "backups").path))
+            #expect(!FileManager.default.fileExists(atPath: copy.appending(path: "libraries/\(created.id.storageString)/backups").path))
         }
     }
 

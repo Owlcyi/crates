@@ -65,26 +65,39 @@ struct LegacyCompatibilityTests {
         }
     }
 
-    @Test func openingATauriLibraryMigratesNothingAndOnlyRecordsTheTime() async throws {
+    /// Opening and reading a Tauri library changes nothing: both databases stay byte for byte the
+    /// same, nothing is migrated, no backup is made and no time is recorded.
+    @Test func openingATauriLibraryChangesNothing() async throws {
         try await withFixtureCopy { data in
             let databaseURL = Self.libraryDatabase(Self.emptyID, in: data)
-            let before = try DatabaseSnapshot(databaseURL)
-            let opened = try LibraryRegistry(dataDirectory: data).openLibrary(id: Self.emptyID).summary
-            #expect(opened.lastOpenedAt != nil)
+            let appURL = data.appending(path: "app.db")
+            let before = try DatabaseSnapshot(databaseURL), appBefore = try DatabaseSnapshot(appURL)
+            let registry = try LibraryRegistry(dataDirectory: data)
+            let lastOpened = try registry.listLibraries().libraries.first { $0.id == Self.emptyID }?.lastOpenedAt
+            let library = try registry.openLibrary(id: Self.emptyID)
+            _ = try await library.roots()
+            _ = try await library.resultSet(for: ResultQuery(source: .allFiles, sort: .name))
+            #expect(library.summary.lastOpenedAt == lastOpened)
 
-            let after = try DatabaseSnapshot(databaseURL)
-            #expect(after.userVersion == before.userVersion)
-            #expect(after.schema == before.schema)
-            #expect(after.rows == before.rows)
+            #expect(try DatabaseSnapshot(databaseURL) == before)
+            #expect(try DatabaseSnapshot(appURL) == appBefore)
+            #expect(!FileManager.default.fileExists(atPath: data.appending(path: "backups").path))
+            #expect(!FileManager.default.fileExists(atPath: databaseURL.deletingLastPathComponent().appending(path: "backups").path))
         }
     }
 
-    /// The first Swift open of a Tauri library leaves a backup holding exactly what Rust wrote.
-    @Test func openingATauriLibraryBacksUpWhatRustWrote() async throws {
+    /// The first change Swift makes to a Tauri library comes after a backup holding exactly what
+    /// Rust wrote, and records the library as opened.
+    @Test func theFirstChangeToATauriLibraryBacksUpWhatRustWrote() async throws {
         try await withFixtureCopy { data in
             let databaseURL = Self.libraryDatabase(Self.photosID, in: data)
             let before = try DatabaseSnapshot(databaseURL)
-            let library = try LibraryRegistry(dataDirectory: data).openLibrary(id: Self.photosID)
+            let registry = try LibraryRegistry(dataDirectory: data)
+            let library = try registry.openLibrary(id: Self.photosID)
+            let started = Date.now.addingTimeInterval(-1)
+            _ = try await library.addRoot(at: data.deletingLastPathComponent())
+            let recorded = try #require(try registry.listLibraries().libraries.first { $0.id == Self.photosID }?.lastOpenedAt)
+            #expect(recorded >= started)
             let backups = DatabaseBackup.backups(in: databaseURL.deletingLastPathComponent().appending(path: "backups"), prefix: "library")
             try #require(backups.count == 1)
             let backup = try DatabaseSnapshot(backups[0])

@@ -2,8 +2,9 @@ import CratesCore
 import Foundation
 import Observation
 
-/// One open library, shared by every window that shows it: its folders, totals, scans, and a cache
-/// of folder listings.
+/// One open library, shared by every window that shows it: its folders, totals, scans, a cache of
+/// subfolder listings, and its thumbnails. It is also what the results component reads from
+/// (`ResultsProvider`).
 ///
 /// Main-actor state, background work: `Library` reads and writes on GRDB's queues and scans run in
 /// the `LibraryIndexer` actor, so nothing here blocks a window.
@@ -16,6 +17,7 @@ final class LibraryModel {
     }
 
     let library: Library
+    let thumbnails: ThumbnailService
     var id: UUID { library.summary.id }
     /// Kept current by `LibraryStore` when the library is renamed.
     var name: String
@@ -33,29 +35,40 @@ final class LibraryModel {
     var actionError: String?
 
     private var scanTasks: [LibraryRoot.ID: Task<Void, Never>] = [:]
-    /// Folder listings by location, valid for the current `revision`.
-    private var contentsCache: [FolderLocation: FolderContents] = [:]
-    @ObservationIgnored private var pendingContents: [PendingKey: Task<FolderContents, any Error>] = [:]
+    /// Subfolders by location, valid for the current `revision`.
+    private var subfolderCache: [FolderLocation: [FolderSummary]] = [:]
+    @ObservationIgnored private var pendingSubfolders: [PendingKey: Task<[FolderSummary], any Error>] = [:]
     private let onChange: @MainActor () async -> Void
 
-    init(library: Library, onChange: @escaping @MainActor () async -> Void) {
+    /// - Parameter thumbnailFolder: this library's own thumbnail cache folder.
+    init(library: Library, thumbnailFolder: URL, onChange: @escaping @MainActor () async -> Void) {
         self.library = library
         self.name = library.summary.name
         self.onChange = onChange
+        thumbnails = ThumbnailService(folder: thumbnailFolder)
+        // Keeps the disk cache within its budget; it lists the whole cache, so not on the main actor.
+        let thumbnails = thumbnails
+        Task.detached(priority: .background) { thumbnails.trimDiskCache() }
     }
 
     // MARK: - Reading
 
-    /// Loads folders and totals. The first call decides between `.ready` and `.failed`.
+    /// Loads folders and totals. The first call decides between `.ready` and `.failed`. The reads run in a
+    /// task of their own, so a view whose task is cancelled while the library opens can't mark it failed.
     func refresh() async {
+        let library = library
+        let loaded = await Task { () async throws -> ([LibraryRoot], LibraryStatistics) in
+            (try await library.roots(), try await library.statistics())
+        }.result
         do {
-            roots = try await library.roots()
-            statistics = try await library.statistics()
+            let (newRoots, newStatistics) = try loaded.get()
+            roots = newRoots
+            statistics = newStatistics
             phase = .ready
         } catch {
             if phase == .loading { phase = .failed(error.localizedDescription) } else { actionError = error.localizedDescription }
         }
-        contentsCache.removeAll()
+        subfolderCache.removeAll()
         revision += 1
     }
 
@@ -63,19 +76,19 @@ final class LibraryModel {
         roots.first { $0.id == id }
     }
 
-    /// A folder's listing, from the cache when this revision already loaded it.
+    /// A folder's subfolders, from the cache when this revision already loaded them.
     /// Callers asking for the same folder at once (the sidebar tree and the browser) share one read.
-    func contents(of location: FolderLocation) async throws -> FolderContents {
-        if let cached = contentsCache[location] { return cached }
+    func subfolders(of location: FolderLocation) async throws -> [FolderSummary] {
+        if let cached = subfolderCache[location] { return cached }
         let key = PendingKey(location: location, revision: revision)
-        if let pending = pendingContents[key] { return try await pending.value }
+        if let pending = pendingSubfolders[key] { return try await pending.value }
         let library = library
-        let task = Task { try await library.folderContents(of: location) }
-        pendingContents[key] = task
-        defer { pendingContents[key] = nil }
-        let contents = try await task.value
-        if revision == key.revision { contentsCache[location] = contents }
-        return contents
+        let task = Task { try await library.subfolders(of: location) }
+        pendingSubfolders[key] = task
+        defer { pendingSubfolders[key] = nil }
+        let subfolders = try await task.value
+        if revision == key.revision { subfolderCache[location] = subfolders }
+        return subfolders
     }
 
     private struct PendingKey: Hashable {
@@ -83,8 +96,8 @@ final class LibraryModel {
         let revision: Int
     }
 
-    func cachedContents(of location: FolderLocation) -> FolderContents? {
-        contentsCache[location]
+    func cachedSubfolders(of location: FolderLocation) -> [FolderSummary]? {
+        subfolderCache[location]
     }
 
     /// Where a folder is on disk now, if its root is reachable.
@@ -94,8 +107,7 @@ final class LibraryModel {
     }
 
     func url(for file: FileItem) -> URL? {
-        guard file.status == .ok, let root = root(file.rootID), root.status == .online else { return nil }
-        return URL(filePath: root.path + "/" + file.relativePath)
+        root(file.rootID)?.url(for: file)
     }
 
     // MARK: - Folders and scans
@@ -165,5 +177,19 @@ final class LibraryModel {
 
     func cancelAll() {
         for task in scanTasks.values { task.cancel() }
+    }
+}
+
+extension LibraryModel: ResultsProvider {
+    func resultSet(for query: ResultQuery) async throws -> ResultSet {
+        try await library.resultSet(for: query)
+    }
+
+    func files(ids: [Int64]) async throws -> [FileItem] {
+        try await library.files(ids: ids)
+    }
+
+    func totalSize(ids: [Int64]) async throws -> Int64 {
+        try await library.totalSize(ids: ids)
     }
 }

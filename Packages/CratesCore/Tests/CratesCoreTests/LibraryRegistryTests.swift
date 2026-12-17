@@ -53,10 +53,12 @@ struct LibraryRegistryTests {
             let newer = try registry.createLibrary(named: "Newer")
             #expect(try registry.listLibraries().libraries.map(\.id) == [newer.id, older.id])
 
+            // Opening alone doesn't count as use; the first change does.
             try await Task.sleep(for: .milliseconds(5))
-            let opened = try registry.openLibrary(id: older.id).summary
+            let opened = try registry.openLibrary(id: older.id)
+            #expect(try registry.listLibraries().libraries.map(\.id) == [newer.id, older.id])
+            _ = try await opened.addRoot(at: folder.appending(path: "libraries", directoryHint: .isDirectory))
             #expect(try registry.listLibraries().libraries.map(\.id) == [older.id, newer.id])
-            #expect(try registry.listLibraries().libraries.first == opened)
         }
     }
 
@@ -227,14 +229,18 @@ struct LibraryRegistryTests {
         }
     }
 
-    @Test func openingRecordsTheTimeAndUnknownIdsAreNotFound() async throws {
+    @Test func theFirstChangeRecordsTheTimeAndUnknownIdsAreNotFound() async throws {
         try await withTemporaryFolder { folder in
             let registry = try LibraryRegistry(dataDirectory: folder)
             let library = try registry.createLibrary(named: "Photos")
-            let opened = try registry.openLibrary(id: library.id).summary
-            #expect(opened.lastOpenedAt != nil)
-            #expect(opened.createdAt == library.createdAt)
-            #expect(try registry.listLibraries().libraries == [opened])
+            let opened = try registry.openLibrary(id: library.id)
+            #expect(opened.summary.lastOpenedAt == nil)
+            #expect(opened.summary.createdAt == library.createdAt)
+            #expect(try registry.listLibraries().libraries == [opened.summary])
+            let before = Date.now.addingTimeInterval(-1)
+            _ = try await opened.addRoot(at: folder.appending(path: "libraries", directoryHint: .isDirectory))
+            let recorded = try #require(try registry.listLibraries().libraries.first?.lastOpenedAt)
+            #expect(recorded >= before)
 
             let unknown = UUID()
             #expect(throws: CratesError.libraryNotFound(unknown.uuidString.lowercased())) {

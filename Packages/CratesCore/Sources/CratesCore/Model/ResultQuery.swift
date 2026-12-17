@@ -1,0 +1,71 @@
+import Foundation
+
+/// Which files a list of results shows. Views never interpret a source: they ask the library for
+/// the result set of a `ResultQuery` and display it, so a new source (a tag, a search, a collection)
+/// needs no change to the grid or the list.
+public enum ResultSource: Hashable, Sendable {
+    /// Every indexed file in the library.
+    case allFiles
+    /// Files with no tag.
+    case untagged
+    /// Files first indexed at or after a moment.
+    case recentlyAdded(since: Date)
+    /// Files that are missing or on a drive that isn't connected.
+    case unavailable
+    /// The files directly inside one folder (not those in its subfolders).
+    case folder(FolderLocation)
+    /// A fixed set of files, by id (a selection, a drop). Ids that no longer exist are left out.
+    case files([Int64])
+}
+
+/// How a result set is ordered. Ties are broken by file id, so an order is always total and stable.
+public struct ResultSort: Hashable, Sendable, Codable {
+    public enum Field: String, Hashable, Sendable, Codable, CaseIterable {
+        case name
+        case kind
+        case size
+        case dateModified
+        case dateAdded
+    }
+
+    public var field: Field
+    public var ascending: Bool
+
+    public init(_ field: Field, ascending: Bool) {
+        self.field = field
+        self.ascending = ascending
+    }
+
+    public static let name = ResultSort(.name, ascending: true)
+    public static let newestFirst = ResultSort(.dateModified, ascending: false)
+    public static let recentlyAddedFirst = ResultSort(.dateAdded, ascending: false)
+}
+
+/// A source, an order and an optional name filter: everything that decides a result set.
+public struct ResultQuery: Hashable, Sendable {
+    public var source: ResultSource
+    public var sort: ResultSort
+    /// Keeps files whose name contains this text, ignoring case. Empty or blank: no filter.
+    public var nameFilter: String
+
+    public init(source: ResultSource, sort: ResultSort, nameFilter: String = "") {
+        self.source = source
+        self.sort = sort
+        self.nameFilter = nameFilter
+    }
+}
+
+/// The files a query matched, in order, as ids only. Row details are fetched separately, a page
+/// at a time (`Library.files(ids:)`), so a result set of a whole library stays small
+/// (8 bytes per file) and quick to compute.
+public struct ResultSet: Sendable {
+    public let query: ResultQuery
+    public let ids: [Int64]
+
+    public init(query: ResultQuery, ids: [Int64]) {
+        self.query = query
+        self.ids = ids
+    }
+
+    public var count: Int { ids.count }
+}

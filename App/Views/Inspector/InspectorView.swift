@@ -21,8 +21,11 @@ struct InspectorView: View {
                 folderDetails(location, summary)
             case .file(let file):
                 fileDetails(file)
-            case .multiple(let folders, let files):
-                multipleDetails(folders: folders, files: files)
+            case .files(let ids):
+                MultipleFilesDetails(library: library, ids: ids)
+            case .loading:
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -97,8 +100,7 @@ struct InspectorView: View {
     private func fileDetails(_ file: FileItem) -> some View {
         Form {
             Header(title: file.name, subtitle: file.kind.singularName) {
-                Image(nsImage: FileIcon.image(for: file)).resizable().frame(width: 64, height: 64)
-                    .opacity(file.status == .ok ? 1 : 0.5)
+                FilePreview(file: file, library: library)
             }
             Section("Information") {
                 if file.status != .ok {
@@ -118,24 +120,12 @@ struct InspectorView: View {
             }
             Section {
                 actions(url: library.url(for: file)) {
-                    Button("Open") { browser.open([.file(file.id)]) }
+                    Button("Open") { browser.open([file]) }
+                        .disabled(library.url(for: file) == nil)
                 }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func multipleDetails(folders: Int, files: [FileItem]) -> some View {
-        Form {
-            Header(title: inflected("^[\(folders + files.count) item](inflect: true)"),
-                   subtitle: String(localized: "Multiple Selection")) {
-                Image(systemName: "square.on.square").font(.system(size: 40)).foregroundStyle(.tint)
-            }
-            Section("Information") {
-                if folders > 0 { LabeledContent("Folders", value: folders.formatted()) }
-                if !files.isEmpty {
-                    LabeledContent("Files", value: files.count.formatted())
-                    LabeledContent("Total Size", value: files.reduce(Int64(0)) { $0 + ($1.size ?? 0) }.fileSize)
+                if browser.place?.location != file.folder {
+                    Button("Show in Enclosing Folder") { browser.showInEnclosingFolder(file) }
+                        .frame(maxWidth: .infinity)
                 }
             }
         }
@@ -190,6 +180,61 @@ private struct PathRow: View {
                 .truncationMode(.middle)
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)
+        }
+    }
+}
+
+/// The file's thumbnail at inspector size (Quick Look's, cached like the grid's), or its icon.
+private struct FilePreview: View {
+    let file: FileItem
+    let library: LibraryModel
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 2)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(.rect(cornerRadius: 4))
+                    .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(.separator, lineWidth: 0.5) }
+                    .frame(maxWidth: 240, maxHeight: 200)
+            } else {
+                Image(nsImage: FileIcon.image(for: file)).resizable().frame(width: 64, height: 64)
+            }
+        }
+        .opacity(file.status == .ok ? 1 : 0.5)
+        .task(id: file) {
+            let request = ThumbnailRequest(file: file, url: library.url(for: file), sizeClass: .medium)
+            image = library.thumbnails.cachedImage(for: request)
+            if image == nil { image = try? await library.thumbnails.image(for: request) }
+        }
+    }
+}
+
+/// Several files: how many and how large together. Works for any number of files, since the total
+/// is computed in the database from ids.
+private struct MultipleFilesDetails: View {
+    let library: LibraryModel
+    let ids: Set<Int64>
+    @State private var totalSize: Int64?
+
+    var body: some View {
+        Form {
+            Header(title: inflected("^[\(ids.count) file](inflect: true)"), subtitle: String(localized: "Multiple Selection")) {
+                Image(systemName: "square.on.square").font(.system(size: 40)).foregroundStyle(.tint)
+            }
+            Section("Information") {
+                LabeledContent("Files", value: ids.count.formatted())
+                LabeledContent("Total Size") {
+                    if let totalSize { Text(totalSize.fileSize) } else { ProgressView().controlSize(.small) }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task(id: ids) {
+            totalSize = nil
+            totalSize = try? await library.totalSize(ids: Array(ids))
         }
     }
 }
