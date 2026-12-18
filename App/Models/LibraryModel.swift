@@ -18,6 +18,8 @@ final class LibraryModel {
 
     let library: Library
     let thumbnails: ThumbnailService
+    /// The library's tags, shared by its windows.
+    let tags: TagsModel
     var id: UUID { library.summary.id }
     /// Kept current by `LibraryStore` when the library is renamed.
     var name: String
@@ -46,6 +48,7 @@ final class LibraryModel {
         self.name = library.summary.name
         self.onChange = onChange
         thumbnails = ThumbnailService(folder: thumbnailFolder)
+        tags = TagsModel(library: library)
         // Keeps the disk cache within its budget; it lists the whole cache, so not on the main actor.
         let thumbnails = thumbnails
         Task.detached(priority: .background) { thumbnails.trimDiskCache() }
@@ -70,6 +73,8 @@ final class LibraryModel {
         }
         subfolderCache.removeAll()
         revision += 1
+        // Tags are read with the rest; a scan can change which files they find.
+        if phase == .ready { await tags.load() }
     }
 
     func root(_ id: LibraryRoot.ID) -> LibraryRoot? {

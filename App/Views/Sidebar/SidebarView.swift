@@ -1,12 +1,11 @@
 import CratesCore
 import SwiftUI
 
-/// The library switcher, then the library's places: Library (whole-library results) and Locations
-/// (its folders as a tree). Every place opens the same results grid.
+/// The library switcher, then the library's places: Library (whole-library results), Tags (the tag
+/// tree) and Locations (its folders as a tree). Every place opens the same results grid.
 ///
-/// Sections follow the approved order Library · Tags · Collections · Locations; Tags (S5) and
-/// Collections (S7) join as sections of their own when their milestones add them, each with a
-/// `SidebarItem` case. Nothing is shown for them before they exist.
+/// Sections follow the approved order Library · Tags · Collections · Locations; Collections (S7)
+/// joins as a section of its own when its milestone adds it. Nothing is shown for it before then.
 struct SidebarView: View {
     @Bindable var browser: BrowserModel
     let store: LibraryStore
@@ -22,6 +21,7 @@ struct SidebarView: View {
                     LibraryPlaceRow(place: place, library: library)
                 }
             }
+            SidebarTagsSection(browser: browser)
             Section("Locations") {
                 ForEach(library.roots) { root in
                     FolderTreeNode(browser: browser, location: FolderLocation(rootID: root.id), root: root, summary: nil)
@@ -34,7 +34,11 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .top, spacing: 0) {
+        // Delete (⌘⌫) on a selected tag asks to delete it.
+        .onDeleteCommand {
+            if let tag = browser.place?.tagID { Task { await browser.confirmDeletion(of: tag) } }
+        }
+        .sidebarBar(edge: .top) {
             LibrarySwitcher(library: library, store: store, actions: actions, switchLibrary: switchLibrary) {
                 browser.go(to: .overview)
             }
@@ -42,7 +46,7 @@ struct SidebarView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 6)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .sidebarBar(edge: .bottom) {
             HStack {
                 Button { browser.isImportingFolders = true } label: {
                     Label("Add Folders", systemImage: "plus")
@@ -53,6 +57,19 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+        }
+    }
+}
+
+private extension View {
+    /// Pins content above or below the sidebar list. Rows that scroll beneath it are covered:
+    /// macOS 26 draws its scroll edge effect under a bar; earlier systems get a bar background.
+    @ViewBuilder
+    func sidebarBar<Content: View>(edge: VerticalEdge, @ViewBuilder content: () -> Content) -> some View {
+        if #available(macOS 26, *) {
+            safeAreaBar(edge: edge, spacing: 0, content: content)
+        } else {
+            safeAreaInset(edge: edge, spacing: 0) { content().background(.bar) }
         }
     }
 }

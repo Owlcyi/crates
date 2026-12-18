@@ -3,8 +3,8 @@ import CratesCore
 import Foundation
 import Observation
 
-/// A place the sidebar can select. Tags (S5) and collections (S7) join this enum when their
-/// milestones add them, each mapping to a `ResultSource`.
+/// A place the sidebar can select. Collections (S7) join this enum when their milestone adds them,
+/// each mapping to a `ResultSource`.
 enum SidebarItem: Hashable, Sendable {
     case allFiles
     case untagged
@@ -12,9 +12,23 @@ enum SidebarItem: Hashable, Sendable {
     case unavailable
     case overview
     case folder(FolderLocation)
+    /// A tag: its files and its subtags' files.
+    case tag(Int64)
 
     var location: FolderLocation? {
         if case .folder(let location) = self { location } else { nil }
+    }
+
+    var tagID: Int64? {
+        if case .tag(let id) = self { id } else { nil }
+    }
+
+    /// Whether the files shown depend on tags, so they reload when tags change.
+    var dependsOnTags: Bool {
+        switch self {
+        case .untagged, .tag: true
+        default: false
+        }
     }
 
     /// The library-wide places, in sidebar order.
@@ -33,6 +47,7 @@ enum SidebarItem: Hashable, Sendable {
             .recentlyAdded(since: Calendar.current.startOfDay(for: .now.addingTimeInterval(-Double(Self.recentDays) * 86_400)))
         case .unavailable: .unavailable
         case .folder(let location): .folder(location)
+        case .tag(let id): .tag(id)
         case .overview: nil
         }
     }
@@ -41,6 +56,7 @@ enum SidebarItem: Hashable, Sendable {
     fileprivate var sortKey: String {
         switch self {
         case .folder: "folder"
+        case .tag: "tag"
         default: String(describing: self)
         }
     }
@@ -48,7 +64,7 @@ enum SidebarItem: Hashable, Sendable {
     fileprivate var defaultSort: ResultSort {
         switch self {
         case .folder, .unavailable, .overview: .name
-        case .allFiles, .untagged: .newestFirst
+        case .allFiles, .untagged, .tag: .newestFirst
         case .recentlyAdded: .recentlyAddedFirst
         }
     }
@@ -65,6 +81,35 @@ enum InspectorSubject: Equatable {
     /// A selected file whose row is still loading.
     case loading
     case nothing
+}
+
+/// A tag sheet a window shows.
+enum TagSheet: Identifiable, Equatable {
+    /// A new tag, at the top level or under a parent.
+    case create(parent: Int64?)
+    case edit(Int64)
+    /// Choosing a new parent for a tag.
+    case move(Int64)
+    /// Adding and removing tags on files (Tag Selection, ⌘T).
+    case assign([Int64])
+    /// Every tag, searchable (Manage Tags).
+    case manage
+
+    var id: String {
+        switch self {
+        case .create(let parent): "create-\(parent.map(String.init) ?? "top")"
+        case .edit(let id): "edit-\(id)"
+        case .move(let id): "move-\(id)"
+        case .assign(let ids): "assign-\(ids.count)-\(ids.first ?? 0)"
+        case .manage: "manage"
+        }
+    }
+}
+
+/// A tag deletion waiting for confirmation, with what it would do.
+struct PendingTagDeletion: Identifiable {
+    let id: Int64
+    let impact: TagDeletionImpact
 }
 
 /// One window's browsing state: where it is, and the results it shows there. Business logic stays
@@ -87,6 +132,12 @@ final class BrowserModel {
     private(set) var subfolders: [FolderSummary] = []
     /// Sidebar folders whose disclosure triangle is open.
     var expandedFolders: Set<FolderLocation> = []
+    /// Sidebar tags whose disclosure triangle is open.
+    var expandedTags: Set<Int64> = []
+    /// The tag sheet shown, if any.
+    var tagSheet: TagSheet?
+    /// A tag deletion the user is asked to confirm.
+    var pendingTagDeletion: PendingTagDeletion?
     var isInspectorPresented = true
     var isImportingFolders = false
     /// A request from Edit ▸ Filter (⌘F): the view focuses the search field, then resets this.
@@ -105,10 +156,26 @@ final class BrowserModel {
                 sorts[place.sortKey] = sort
             },
             extraMenuItems: { [weak self] files in
-                guard let self, files.count == 1, place?.location != files[0].folder else { return [] }
-                return [ResultsMenuItem(title: String(localized: "Show in Enclosing Folder")) { [weak self] in
-                    self?.showInEnclosingFolder(files[0])
-                }]
+                guard let self else { return [] }
+                var items: [ResultsMenuItem] = []
+                if files.count == 1, place?.location != files[0].folder {
+                    items.append(ResultsMenuItem(title: String(localized: "Show in Enclosing Folder")) { [weak self] in
+                        self?.showInEnclosingFolder(files[0])
+                    })
+                }
+                let ids = files.map(\.id)
+                items.append(ResultsMenuItem(title: String(localized: "Tags…")) { [weak self] in
+                    self?.tagSheet = .assign(ids)
+                })
+                if let tag = place?.tagID, let name = library.tags.graph[tag]?.name {
+                    let title = files.count == 1
+                        ? String(localized: "Remove Tag “\(name)”")
+                        : String(localized: "Remove Tag “\(name)” from \(files.count) Files")
+                    items.append(ResultsMenuItem(title: title) { [weak self] in
+                        Task { await self?.removeTag(tag, from: ids) }
+                    })
+                }
+                return items
             }
         )
         showResults()
@@ -195,11 +262,112 @@ final class BrowserModel {
         showResults(revealing: file)
     }
 
-    /// Forgets places that no longer exist (a root no longer in the library).
+    /// Forgets places that no longer exist (a root no longer in the library, a deleted tag).
     func dropUnknownPlaces() {
         let rootIDs = Set(library.roots.map(\.id))
-        history.removeAll { item in item.location.map { !rootIDs.contains($0.rootID) } ?? false }
+        let graph = library.tags.graph
+        let wasShowing = place
+        history.removeAll { item in
+            if let location = item.location { return !rootIDs.contains(location.rootID) }
+            if let tag = item.tagID { return graph[tag] == nil }
+            return false
+        }
         if history.current == nil { history.visit(.allFiles) }
+        if place != wasShowing { didMove() }
+    }
+
+    // MARK: - Tags
+
+    /// The browser's window, set by the window's view.
+    @ObservationIgnored weak var window: NSWindow?
+
+    /// Where tag changes register their Undo: the browser window's own undo manager, the one Edit ▸ Undo
+    /// reaches through the responder chain once the window is key. Read when a change is made, also
+    /// from a sheet (a window of its own, whose undo actions would close with it).
+    var undoManager: UndoManager? { window?.undoManager }
+
+    /// Tags changed: forget deleted tags, and reload results that depend on tags, keeping the
+    /// selection and the scroll position (nothing navigates).
+    func tagsChanged() {
+        dropUnknownPlaces()
+        if place?.dependsOnTags == true { results.reload() }
+    }
+
+    /// Asks to confirm deleting a tag, with what it would do.
+    func confirmDeletion(of tag: Int64) async {
+        do {
+            pendingTagDeletion = PendingTagDeletion(id: tag, impact: try await library.tags.deletionImpact(of: tag))
+        } catch {
+            library.tags.actionError = error.localizedDescription
+        }
+    }
+
+    func deleteTag(_ tag: Int64) async {
+        let name = library.tags.graph[tag]?.name ?? ""
+        do {
+            try await library.tags.perform(String(localized: "Delete Tag “\(name)”"), undoManager: undoManager) {
+                try await $0.deleteTag(tag)
+            }
+        } catch {
+            library.tags.actionError = error.localizedDescription
+        }
+    }
+
+    func assignTags(_ tags: [Int64], to files: [Int64]) async {
+        guard !tags.isEmpty, !files.isEmpty else { return }
+        let name = tags.count == 1 ? String(localized: "Add Tag “\(library.tags.graph[tags[0]]?.name ?? "")”") : String(localized: "Add Tags")
+        do {
+            try await library.tags.perform(name, undoManager: undoManager) { try await $0.assignTags(tags, to: files) }
+        } catch {
+            library.tags.actionError = error.localizedDescription
+        }
+    }
+
+    func removeTag(_ tag: Int64, from files: [Int64]) async {
+        guard !files.isEmpty else { return }
+        let name = String(localized: "Remove Tag “\(library.tags.graph[tag]?.name ?? "")”")
+        do {
+            try await library.tags.perform(name, undoManager: undoManager) { try await $0.removeTags([tag], from: files) }
+        } catch {
+            library.tags.actionError = error.localizedDescription
+        }
+    }
+
+    /// Moves a tag under another (nil: the top level), as a drop or the Move commands do.
+    func moveTag(_ tag: Int64, to parent: Int64?, at index: Int? = nil) async {
+        let graph = library.tags.graph
+        guard graph.canMove(tag, under: parent) else {
+            NSSound.beep()
+            return
+        }
+        let name = String(localized: "Move Tag “\(graph[tag]?.name ?? "")”")
+        let from = graph.primaryParent(of: tag)
+        do {
+            try await library.tags.perform(name, undoManager: undoManager) {
+                try await $0.moveTag(tag, to: parent, at: index, replacing: from)
+            }
+            if let parent { expandedTags.insert(parent) }
+        } catch {
+            library.tags.actionError = error.localizedDescription
+        }
+    }
+
+    /// Moves a tag one place up or down among its siblings.
+    func reorderTag(_ tag: Int64, by offset: Int) async {
+        let graph = library.tags.graph
+        let parent = graph.primaryParent(of: tag)
+        let siblings = graph.siblings(under: parent)
+        guard let index = siblings.firstIndex(of: tag) else { return }
+        let target = index + offset
+        guard siblings.indices.contains(target) else { return }
+        await moveTag(tag, to: parent, at: target)
+    }
+
+    /// Opens Tag Selection for the selected files (⌘T).
+    func tagSelection() {
+        let ids = results.selection.sorted()
+        guard !ids.isEmpty else { return }
+        tagSheet = .assign(ids)
     }
 
     // MARK: - Results
@@ -303,6 +471,7 @@ final class BrowserModel {
         case .unavailable: String(localized: "Missing & Offline")
         case .overview, nil: library.name
         case .folder(let location): location.name ?? library.root(location.rootID)?.name ?? library.name
+        case .tag(let id): library.tags.graph.displayName(of: id)
         }
     }
 

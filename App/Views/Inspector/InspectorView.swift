@@ -2,7 +2,7 @@ import CratesCore
 import SwiftUI
 
 /// Details of what is selected: the library, a folder, a file or several items. Sections are grouped
-/// by subject so later milestones add theirs (tags, notes, ratings) beside "Information".
+/// by subject (Tags, Information) so later milestones add theirs (notes, ratings) beside them.
 struct InspectorView: View {
     let browser: BrowserModel
 
@@ -22,7 +22,7 @@ struct InspectorView: View {
             case .file(let file):
                 fileDetails(file)
             case .files(let ids):
-                MultipleFilesDetails(library: library, ids: ids)
+                MultipleFilesDetails(browser: browser, ids: ids)
             case .loading:
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -101,6 +101,9 @@ struct InspectorView: View {
         Form {
             Header(title: file.name, subtitle: file.kind.singularName) {
                 FilePreview(file: file, library: library)
+            }
+            Section("Tags") {
+                TagAssignmentEditor(browser: browser, ids: [file.id])
             }
             Section("Information") {
                 if file.status != .ok {
@@ -215,14 +218,18 @@ private struct FilePreview: View {
 /// Several files: how many and how large together. Works for any number of files, since the total
 /// is computed in the database from ids.
 private struct MultipleFilesDetails: View {
-    let library: LibraryModel
+    let browser: BrowserModel
     let ids: Set<Int64>
+    private var library: LibraryModel { browser.library }
     @State private var totalSize: Int64?
 
     var body: some View {
         Form {
             Header(title: inflected("^[\(ids.count) file](inflect: true)"), subtitle: String(localized: "Multiple Selection")) {
                 Image(systemName: "square.on.square").font(.system(size: 40)).foregroundStyle(.tint)
+            }
+            Section("Tags") {
+                TagAssignmentEditor(browser: browser, ids: ids.sorted())
             }
             Section("Information") {
                 LabeledContent("Files", value: ids.count.formatted())

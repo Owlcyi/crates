@@ -46,6 +46,14 @@ enum ResultQueryCompiler {
         case .files(let ids):
             conditions.append("f.id IN (SELECT value FROM json_each(?))")
             arguments += [jsonArray(ids)]
+        case .tag(let id):
+            // Through `file_tags_by_tag` for the tag and each descendant in `tag_closure` (whose
+            // self row is not relied on: data written by other tools may lack it).
+            conditions.append("""
+                f.id IN (SELECT file_id FROM file_tags WHERE tag_id = ?
+                         OR tag_id IN (SELECT descendant_id FROM tag_closure WHERE ancestor_id = ?))
+                """)
+            arguments += [id, id]
         }
 
         if let filter = nameFilter(query.nameFilter) {

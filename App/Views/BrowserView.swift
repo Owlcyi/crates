@@ -52,6 +52,26 @@ struct BrowserView: View {
             }
         }
         .onChange(of: library.roots) { browser.dropUnknownPlaces() }
+        // Tags changed: results that depend on tags reload, keeping the selection.
+        .onChange(of: library.tags.revision) { browser.tagsChanged() }
+        // Tag changes register their Undo with the window's own undo manager: the one Edit ▸ Undo
+        // reaches through the responder chain (SwiftUI's environment value is a different object).
+        .background(WindowReader { browser.window = $0 })
+        .sheet(item: $browser.tagSheet) { sheet in
+            switch sheet {
+            case .create(let parent): TagEditorSheet(browser: browser, mode: .create(parent: parent))
+            case .edit(let id): TagEditorSheet(browser: browser, mode: .edit(id))
+            case .move(let id): TagMoveSheet(browser: browser, id: id)
+            case .assign(let ids): TagSelectionSheet(browser: browser, ids: ids)
+            case .manage: TagManagerSheet(browser: browser)
+            }
+        }
+        .tagDeletionAlert(browser: browser, pending: $browser.pendingTagDeletion)
+        .alert("Something Went Wrong", isPresented: hasTagError) {
+            Button("OK") {}
+        } message: {
+            Text(library.tags.actionError ?? "")
+        }
         // A scan finished or a folder was added: what is shown may have changed.
         .onChange(of: library.revision) { Task { await browser.indexChanged() } }
         .focusedSceneValue(\.browser, browser)
@@ -140,6 +160,10 @@ struct BrowserView: View {
         return library.name
     }
 
+    private var hasTagError: Binding<Bool> {
+        Binding(get: { library.tags.actionError != nil }, set: { if !$0 { library.tags.actionError = nil } })
+    }
+
     private var hasActionError: Binding<Bool> {
         Binding(get: { library.actionError != nil }, set: { if !$0 { library.actionError = nil } })
     }
@@ -220,6 +244,31 @@ extension ResultSort.Field {
         case .name, .kind: String(localized: "Z to A")
         case .size: String(localized: "Largest First")
         case .dateModified, .dateAdded: String(localized: "Newest First")
+        }
+    }
+}
+
+/// Hands over the window the view is in, once it is in one.
+private struct WindowReader: NSViewRepresentable {
+    let update: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.update = update
+        return view
+    }
+
+    func updateNSView(_ view: ReaderView, context: Context) {
+        view.update = update
+        if let window = view.window { update(window) }
+    }
+
+    final class ReaderView: NSView {
+        var update: (NSWindow) -> Void = { _ in }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { update(window) }
         }
     }
 }

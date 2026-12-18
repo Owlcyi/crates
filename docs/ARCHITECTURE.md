@@ -1,6 +1,6 @@
 # Crates: Architecture
 
-Status: v0.6 (2026-12-14) · **Native macOS app for tag-based file discovery** · S0–S3 complete · [tag-first product direction and roadmap](#product-direction-tag-first-discovery-approved-2026-12-14) approved
+Status: v0.7 (2026-12-17) · **Native macOS app for tag-based file discovery** · S0–S4 complete, S5 implemented (in review) · [tag-first product direction and roadmap](#product-direction-tag-first-discovery-approved-2026-12-14) approved
 Stack: Swift 6 · SwiftUI + AppKit · Swift Concurrency · GRDB on SQLite (FTS5). Planned: QuickLookThumbnailing, FSEvents.
 
 This is the single architecture reference for Crates. Related documents:
@@ -883,10 +883,235 @@ unchanged afterwards. The 2 GB disk budget is tested at full size (`theDefaultBu
 2.25 GB of entries trimmed to exactly 2 GB, oldest first). To reach the Untagged and Recently Added empty states before S5 can tag files,
 the scratch library's files were tagged and their added dates moved back 60 days directly in its database.
 
+## S5 notes (2026-12-17)
+Tag management, hierarchy and assignment, on the v2 schema with no migration. The legacy app is untouched and still reads
+everything S5 writes (it uses `file_tags` and `tag_closure`, which S5 keeps exact).
+
+### Components
+| Where | What |
+|---|---|
+| `CratesCore/Tags/TagName.swift` | Name normalisation and validation, the identity key and the search key |
+| `CratesCore/Tags/TagGraph.swift` | `Tag`, `TagColor`, and `TagGraph`: an in-memory snapshot of tags, aliases and parent links (3 queries; 26 ms for 5 000 tags) for the sidebar tree, autocomplete, pickers and live name checks |
+| `CratesCore/Tags/Library+Tags.swift` | The single write path (create, rename, colour, aliases, move and reorder, delete, merge, assign, remove, restore) and the tag reads (graph, counts, per-selection counts, deletion impact, file ids for dropped URLs) |
+| `CratesCore/Tags/TagChange.swift` | `TagError`, `TagChange` and `TagRestorePoint`, the exact Undo and Redo states |
+| `ResultSource.tag(id)` | A tag's files and its descendants' files (D6), through `file_tags_by_tag` and `tag_closure` |
+| `App/Models/TagsModel.swift` | One per open library: the graph, the sidebar counts, a serial queue of changes, and undo registration |
+| `App/Views/Sidebar/SidebarTagsSection.swift` | The Tags section: tree, counts, context menus, drag and drop |
+| `App/Views/Tags/` | The tag editor, Manage Tags, Move To, the assignment editor (inspector and Tags… ⌘T), and shared tag views |
+
+Views hold no rules. Every check (names, cycles, namespaces) runs in CratesCore inside the write transaction. The editors'
+live feedback calls `TagGraph.problem(withName:for:namespace:)`, which a test keeps in step with the store's errors.
+
+### Naming rules as implemented (D4)
+- **Stored form:** NFC. Spaces, tabs and line breaks at either end are trimmed (a pasted name often ends with a newline).
+  Runs of space separators inside the name become one space (U+0020, no-break space and ideographic space included). The
+  name must not be empty and may hold at most 120 Unicode scalars, counted after NFC.
+- **Refused characters:** controls (tabs and line breaks inside a name included), line and paragraph separators, format
+  characters (zero-width space, BOM, bidi controls, soft hyphen, word joiner…), and noncharacters. Allowed: ZWJ and ZWNJ
+  (emoji sequences, Persian and Indic text) and the emoji tag characters (subdivision flags).
+- **Key:** `folding([.caseInsensitive, .widthInsensitive])` with the fixed locale `en_US_POSIX`, then NFC. That gives full
+  case folding (ß = ss), width folding (ＡＢＣ = ABC, ｶﾒﾗ = カメラ) and the same result on every system locale (İ and ı
+  stay distinct from i, even on a Turkish Mac). Accents are kept.
+- **Deviation, case 6:** Unicode full case folding maps the ligatures U+FB00–FB06 and U+FB13–FB17 to their letters
+  ("ﬁ" → "fi"). The approved case says "ﬁle" ≠ "file", so ligatures are copied into the key unfolded; the text around them
+  still folds. Other folding special cases (ŉ, ǰ, ΐ) follow Unicode.
+- **Namespaces:** names and aliases are unique per `disambig_parent_id`; the tags with none share one namespace.
+  - A name equal to another tag's name is `duplicateName`; one equal to another tag's alias is `nameIsAlias`. Both offer
+    Merge.
+  - An alias equal to another tag's name or alias is refused. An alias equal to the tag's own name, or repeated, is
+    dropped.
+  - Renaming a tag to one of its own aliases drops that alias.
+- **Existing duplicates** (D4 case 18): they load and show as they are. The first one by id is reported in errors.
+- **Autocomplete** also ignores accents (`searchKey`, folded once per graph load). Tags whose name starts with the text come
+  first.
+- All 18 approved cases are tests: `TagNameTests` for cases 1–11 and `TagNamingInLibraryTests` for 12–18, plus extra cases
+  (half-width voiced marks, NFD length, tabs, soft hyphen, noncharacters, ZWNJ, subdivision flags).
+
+### Hierarchy (D5)
+- New tags get at most one parent.
+- **Moving** replaces one parent link: the one the tag is shown under (its primary parent), or the one given.
+  - A tag stored with several parents keeps its other links when moved into another tag.
+  - **Move to Top Level** removes all of them, since that is its explicit meaning.
+  - Nothing else is rewritten.
+- **Cycles** are refused before anything is written: a tag cannot move into itself or any of its descendants, and a merge
+  cannot move a tag into its own subtree. Descendants are found from `tag_edges` (the stored truth), not from
+  `tag_closure`.
+- **Closure maintenance:** after a move, delete or merge, only the affected subtree's closure rows are recomputed, from
+  `tag_edges`: every ancestor at its shortest depth, plus the tag's own row at depth 0.
+  - Closure rows of other tags are never touched, even when they were written inconsistently by another tool.
+  - `TagFixture.closureIsExact()` checks the closure against the links after every kind of change.
+  - `ResultSource.tag` doesn't rely on the self rows (legacy data may lack them).
+- **Multi-parent data** is read as stored. The sidebar shows such a tag once, under its primary parent (its first parent
+  in sibling order), and its help tag says "Also under …". Its files appear under every parent.
+- **Order:** siblings sort by `sort_order` (numbered first), then by name as the Finder sorts. Move Up and Move Down
+  (context menu) renumber that one sibling group 1, 2, 3…. Tags never reordered keep a NULL `sort_order` and sort by name.
+
+### Assignment
+- `assignTags(_:to:)` and `removeTags(_:from:)` take any number of tags and files: one statement each over `json_each`, in
+  one transaction.
+- Ids of files no longer in the library are skipped. A file that already has the tag keeps its original `added_at`.
+- The inspector reads a selection's tags with one grouped query over the `(file_id, tag_id)` key: 0.05 ms for one file,
+  1.5 ms for 1 000, 105 ms for 100 000.
+- Tagging never changes the selection or the place shown. Results that depend on tags (Untagged, a tag) reload in place
+  and keep the selection.
+- Ways to tag:
+  - the inspector's Tags section (one or several files);
+  - Tags… (⌘T) and the results context menu;
+  - dropping files on a sidebar tag. Drops from the results or the Finder are mapped to file ids through the roots'
+    current paths; folders are ignored.
+- On a tag's page, the context menu also offers "Remove Tag “X”".
+- Implied parents (D8) show dimmed in the inspector and are never stored.
+
+### Deletion (D7) and undo
+- **Confirmation:** for example, "Delete “Nature”? Its 2 subtags, Forests and Mountains, will move into “Places” and
+  keep their files. 3 files will lose the tag “Nature”; 2 of them will have no tags left. You can undo this." Cancel is the
+  default button. The counts come from `tagDeletionImpact`.
+- **One transaction:**
+  1. Tags disambiguated by the deleted tag are re-pointed to its parent (or to none). If that would collide, the delete
+     is refused.
+  2. Its children are linked to its primary parent; children with other parents keep them.
+  3. The tag row is deleted, and the schema's cascades remove exactly its aliases, links, closure rows and assignments.
+  4. The children's closure is rebuilt.
+  Files are never given another tag. A test fails the transaction just before commit and finds every tag table
+  unchanged.
+- **Exact undo for every change** (not only deletion). Each change captures, in the same transaction, the rows it may
+  touch, before and after: `TagRestorePoint`.
+  - **What is captured:** complete tag rows (every column with its SQLite type), their aliases, the links and closure rows
+    of the affected subtree, and the affected `file_tags` rows with `added_at`.
+  - **Undo and Redo** restore the before and after states in one transaction.
+    - Tag rows are put back with an upsert, never `INSERT OR REPLACE`, whose implicit delete would cascade.
+    - Foreign keys are checked at commit (`defer_foreign_keys`).
+  - **Ids:** restoring puts back the original id. SQLite reuses the highest rowid after a delete, so a tag created after a
+    deletion can take the deleted tag's id. The undo stack undoes that creation first, which a test reproduces.
+  - **Tests:** `everyChangeHasAnExactUndoAndRedo` compares every row of every tag table, with each value's type, after
+    undo and after redo for create, rename, colour, aliases, move, reorder, assign, remove, merge and delete.
+  - **Scale:** the delete-and-undo test covers a tag with children, a colour, an alias, a custom order and assignments; the
+    benchmark covers 100 000 assignments.
+- **Undo is session-only and per window**, as approved. The window's `UndoManager` holds the states (about 24 bytes per
+  assignment).
+  - Changes and undos run strictly in order through `TagsModel`'s serial queue.
+  - Every change registers with the browser window's `NSWindow.undoManager`, read from the window itself, because that is
+    what Edit ▸ Undo reaches through the responder chain. The interactive checks found that neither SwiftUI's
+    `\.undoManager` environment value nor a sheet's undo manager is that object; Undo stayed disabled with either.
+  - An editor's Save (rename, colour, aliases, move) is one undo step.
+  - Undoing after a scan removed some files skips their assignments, since the files no longer exist.
+- **Merge** (offered when a rename collides): the survivor gets the files (keeping each file's earlier date), the
+  children, and the aliases not already present or taken. The merged tag's name becomes an alias. The merged tag is then
+  deleted. Undo restores both exactly (D4 case 17).
+
+### Sidebar counts
+A tag's badge counts the files selecting it shows: its own and its subtags', each once, ignored files left out.
+- Counting every tag reads every assignment: 1.3 s for 1.1 million, in the background. It runs when the library opens
+  and after a scan.
+- After a tag change, only the tags it touched and their ancestors, before and after, are counted again: 1–33 ms. A test
+  checks this incremental update against a full count after every kind of change, its undo and its redo.
+
+### Interface
+- **Sidebar:** a Tags section between Library and Locations.
+  - The tree has disclosure triangles, colours, counts, and "No tags" with a New Tag… row when empty.
+  - The ＋ button in the header creates a tag. ⌘⌫ (Delete) on a selected tag asks to delete it.
+  - Context menu: New Subtag…, Rename…, Colour ▸, Move To…, Move to Top Level, Move Up, Move Down, Delete…. Dropping a
+    tag on another moves it there; dropping it on the section header moves it to the top level.
+- **Editor sheet:** Name, Inside (tree picker without the tag itself and its descendants), Colour (the 13 legacy palette
+  tokens), and Aliases (comma-separated).
+  - Validation shows as you type and disables Create or Save.
+  - A duplicate name under a parent offers "Keep Both, Told Apart by “Parent”", which creates a disambiguated tag.
+  - A rename collision offers Merge.
+- **Manage Tags… (⇧⌘T):** every tag in tree order with counts and aliases. Search matches names and aliases (accents
+  ignored) and shows each match's path. New, New Subtag, Edit, Delete and Show Files. Double-click edits; Delete asks
+  first.
+- **Library menu:** New Tag… (⌥⌘N; inside the tag shown, if any), Tags… (⌘T), Manage Tags… (⇧⌘T). Selecting a tag shows
+  its results with the S4 grid and list, unchanged.
+- **Accessibility:** rows and chips have labels that include counts and "on 3 of 7 files". A partial tag has an "Add to
+  All Files" action. Colour swatches are labelled. Every action is reachable from the keyboard: ⌘T, Return to add the
+  highlighted suggestion, ↑↓ through suggestions, Escape.
+
+### Performance
+Release build, M-series Mac, generated library: 250 000 files, 5 021 tags (20 roots × 10 × 24), 1.1 million assignments.
+`TagBenchmarkTests`, median of 3–7 runs.
+
+| Operation | Median |
+|---|---|
+| Tag graph load (5 021 tags) | 29 ms |
+| Sidebar counts, all tags / after a change | 1 311 ms / 1–33 ms |
+| Results: root tag (12 000 files through 240 descendants) / leaf / tag on 100 000 files / Untagged | 43 / 0.2 / 68 / 35 ms |
+| Inspector: tags of 1 / 1 000 / 100 000 selected files | 0.0 / 1.5 / 105 ms |
+| Autocomplete (5 021 tags) / live name check | 9.6 / 1.3 ms |
+| Assign 1 tag to 10 000 / 100 000 files | 46 / 193 ms |
+| Remove from 10 000 / 100 000 files | 40 / 179 ms |
+| Undo of 10 000 / 100 000 assignments | 51 / 246 ms |
+| Delete a tag on 100 000 files / its undo | 201 / 162 ms |
+| Delete a root with 250 descendants | 66 ms |
+| Move a 25-tag / 251-tag subtree | 60 / 64 ms |
+| Create / rename (name checked against 5 000 tags) | 6.3 / 5.7 ms |
+
+The roadmap's "10 000 files tagged in one action" takes 46 ms. No in-memory index was needed (D9). The 100 000-file
+selection in the inspector (105 ms) misses the 16 ms target, but it runs off the main thread, and the chips show a progress
+indicator until it returns.
+
+### Deviations and limitations
+- **Ligatures** stay distinct from their letters (see naming rules), against Unicode full case folding.
+- **Several parents:** "Move to Top Level" on a tag with several stored parents removes all of its links. A move into
+  another tag replaces only the link it was moved from.
+- **Tags… (⌘T)** is a sheet, not a popover. The inspector uses tag chips with a search field, not an `NSTokenField`.
+- **Reordering** uses Move Up and Move Down in the context menu; dragging between rows to reorder isn't supported.
+  Dragging a tag onto another nests it.
+- **Merge** is reached through a colliding rename (the editor and Manage Tags offer it); there is no separate Merge
+  command.
+- **Columns not edited:** `short_name`, `icon`, `is_category` and `is_hidden` are kept exactly as stored. Undo restores
+  them.
+- **Undo is in memory** for the window's session (approved). A persistent "Recently Deleted Tags" would need v3.
+- **Badges after a scan** are recomputed in full (1.3 s at a million assignments, in the background). Until then they show
+  the previous counts.
+- **The app has no test target.** Rules and data live in CratesCore, with 48 tag tests. The interface was checked by
+  scripted input on scratch libraries (below).
+
+### Tests
+- `TagNameTests`: cases 1–11.
+- `TagNamingInLibraryTests`: cases 12–18 and stored normalisation.
+- `TagStoreTests`, which covers:
+  - create, rename and colour; duplicate names; live checks matching the store;
+  - aliases; the hierarchy and its closure; a parent finding its descendants' files and counts;
+  - moves, cycles, reordering, and multi-parent data read and kept;
+  - bulk assignment and removal; dates kept; 10 000 files in one undoable action;
+  - deleting a leaf, a tag with children and a top-level tag; disambiguation re-pointing and refusal;
+  - rollback on failure; id reuse; exact undo and redo of every change; merges;
+  - incremental counts against full counts; concurrent and repeated operations (20 creates and 40 bulk assigns at
+    once, and the same name created 8 times at once: exactly one wins);
+  - a 910-tag tree with 150 000 assignments.
+- `TagLegacyCompatibilityTests`: the legacy fixture's Holiday ⊃ Beach loads. The legacy app's own query
+  (`file_tags JOIN tag_closure`) returns the same files as Crates after a create, assign, move, and delete with undo.
+- `TagBenchmarkTests` is opt-in (`CRATES_TAG_BENCH=1`). `DevelopmentLibraryTests` can seed sample tags
+  (`CRATES_DEV_TAGS=<count>`).
+
+### Interactive verification
+Checked by scripted input on two scratch libraries opened with `-CratesDataDirectory`: "Tag Checks" (60 images, 8
+tags) and "Many Tags" (30 000 files, 1 999 tags). After each step the tag tables were read (read-only) and compared row
+for row with the expected state.
+- Sidebar tree, colours and counts; selecting a tag shows its files and its subtags' files.
+- Inspector chips: own tags removable, inherited ones dimmed. With several files selected, partial chips show "7 of 11",
+  and clicking one adds the tag to the rest.
+- Tags… (⌘T) on 11 files added exactly 11 rows and kept the selection.
+- New Tag (⌥⌘N) refuses "FORESTS" beside "Forests" and offers to keep both told apart by their parent.
+- Deleting a tag: Return chooses Cancel. Delete removes only that tag's rows, and its subtags move up with their files.
+  A window showing the deleted tag goes back to All Files.
+- Move to Top Level and dragging a tag onto another change only the moved links and the closure rows below them.
+- Every undo and redo restored the tables exactly.
+- Manage Tags (⇧⌘T) searches 1 999 tags as you type.
+- S4 still works: list view, Quick Look and sorting.
+
+Problems found and fixed during these checks:
+- Undo stayed disabled; it now registers with the window's undo manager (see Deletion and undo).
+- ⌥⌘T was dropped by the system, because macOS reserves it for Show/Hide Toolbar; Manage Tags moved to ⇧⌘T.
+- A cancelled launch-time read was shown as an error; the graph now loads in a task of its own.
+- The deletion message read "Its 3 subtag,"; it is now spelled out for one and for several.
+- Sidebar rows scrolled under the Add Folders bar; the bars now cover them.
+- The tag editor sheet had no visible title.
+
 ## Product direction: tag-first discovery (approved 2026-12-14)
 *Status: approved 2026-12-14, with the amendments recorded in [Decisions](#decisions-approved-2026-12-14) (D3, D5, D7) and the
-[backup and undo policy](#backup-and-undo-policy). Nothing in this section is implemented yet: the tag system starts in S5,
-after S4.*
+[backup and undo policy](#backup-and-undo-policy). Tag management (S5) is implemented; see
+[S5 notes](#s5-notes-2026-12-17). Discovery by tags (S6) and later milestones are not yet.*
 
 ### What Crates is
 Crates is a native macOS app for **organising and discovering files through tags**. The workflow it is built around:
@@ -1123,7 +1348,7 @@ Approved; replaces the original S4–S11 in §3.2.
 | # | Milestone | Scope | Done when |
 |---|---|---|---|
 | **S4** (implemented, in review) | Visual results | The reusable [results component](#results-component-s4-requirement): `ResultSource` (folder, All Files, Untagged, Missing & Offline; fixed id lists) → `ResultSet` of file ids → paged row loading; `NSCollectionView` grid; `NSTableView` list; `ThumbnailService` (Quick Look thumbnails, memory + disk cache); Quick Look on Space; inspector preview; drag out; sidebar restructured into Library and Locations, both opening the grid. Afterwards the legacy app is frozen (D3) | All Files at 250 k scrolls smoothly; offline files show cached thumbnails; the grid and list contain no folder- or tag-specific code |
-| **S5** | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
+| **S5** (implemented, in review) | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
 | **S6** | Tag search and filters | Full `Query` AST, compiler, text syntax parser; search tokens; All/Any/Exclude; kind, extension, location, status, size, date and name filters; live results (GRDB `ValueObservation`); query benchmarks in the test suite | The D11 targets hold at 250 k files |
 | **S7** | Collections and saved searches | Manual collections (ordered, nested); smart collections = saved `Query`; sidebar Collections section | A search saved as a smart collection round-trips exactly |
 | **S8** | Metadata and advanced filtering | Background metadata jobs (dimensions, duration, pages); rating and note; custom fields; rule-builder UI over the same AST; richer previews (PDFKit, AVKit, text) | Every filter in the rule builder is indexable and < 100 ms |
@@ -1183,7 +1408,8 @@ own.
 | D11 | Performance targets | **Approved as initial targets:** < 100 ms typical, < 250 ms broad ORs, < 16 ms inspector and autocomplete, at 250 k files |
 
 ### Open points
-To settle before or during S5; none blocks S4.
+Settled in S5 as described in the [S5 notes](#s5-notes-2026-12-17): undo is per window and session-only; the rules are
+enforced by the app.
 - **Undo lasts for the session.** The undo manager is per window and in memory, so exact undo is available until the window
   or library closes, not after relaunch. A persistent "Recently Deleted Tags" would need a new table, so a migration (v3).
 - **Rules are app-enforced until v3.** Name uniqueness and a single parent have no database constraint while the legacy app

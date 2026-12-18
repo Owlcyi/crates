@@ -1,7 +1,7 @@
 import CratesCore
 import SwiftUI
 
-/// A library-wide place (All Files, Untagged, Recently Added, Missing & Offline): the results
+/// A library-wide place (All Files, Untagged, Recently Added, Missing & Offline, a tag): the results
 /// component, a scan banner while scanning, and the status bar. What each place means is only in
 /// its empty state; the results themselves come from the place's `ResultSource`.
 struct LibraryResultsView: View {
@@ -48,6 +48,12 @@ struct LibraryResultsView: View {
         case .unavailable:
             ContentUnavailableView("Every File Is Available", systemImage: "checkmark.circle",
                                    description: Text("Files that are missing, or on a drive that isn’t connected, appear here."))
+        case .tag(let id):
+            ContentUnavailableView {
+                Label("No Files Tagged “\(library.tags.graph[id]?.name ?? "")”", systemImage: "tag")
+            } description: {
+                Text("Drag files onto the tag in the sidebar, or select files and choose Tags (⌘T).")
+            }
         default:
             ContentUnavailableView("No Files", systemImage: "doc")
         }

@@ -127,6 +127,16 @@ struct CratesCommands: Commands {
                 .keyboardShortcut(".")
                 .disabled(browser?.library.isScanning != true)
             Divider()
+            Button("New Tag…") { browser?.tagSheet = .create(parent: browser?.place?.tagID) }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(browser?.library.phase != .ready)
+            Button("Tags…") { browser?.tagSelection() }
+                .keyboardShortcut("t")
+                .disabled(browser?.showsResults != true || browser?.results.selection.isEmpty != false)
+            Button("Manage Tags…") { browser?.tagSheet = .manage }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(browser?.library.phase != .ready)
+            Divider()
             Button("Rename Library…") { window?.renameLibrary?() }
                 .disabled(window?.renameLibrary == nil)
             Button("Show All Libraries") { window?.showAllLibraries?() }

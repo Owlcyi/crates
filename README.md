@@ -25,9 +25,11 @@ Crates libraries stay openable by it until a future database migration (v3) is n
 followed, drives that are unplugged kept as offline); verified backups before any database change; one window per library
 with a sidebar (All Files, Untagged, Recently Added, Missing & Offline, and the folder tree), a thumbnail grid and a sortable
 list for every place (Quick Look, filter by name, drag out as copies, keyboard navigation), back/forward, a library overview,
-an inspector with a preview, and menus. S4 is implemented and in review.
+an inspector with a preview, and menus; tags (S5): a tag tree in the sidebar with counts, creating, renaming, colouring,
+moving and deleting tags (with exact undo), aliases, tagging one or many files from the inspector, ⌘T or by dropping them on
+a tag, and a tag's page showing its files and its subtags' files. S5 is implemented and in review.
 **Next:** the [tag-first plan](docs/ARCHITECTURE.md#product-direction-tag-first-discovery-approved-2026-12-14), approved
-2026-12-14: tag management, hierarchy and assignment (S5), tag search and filters (S6), and the rest below. Tags already exist in the database format; nothing in the app reads or writes them yet.
+2026-12-14: tag search and filters (S6), and the rest below.
 
 | Milestone | Status |
 |---|---|
@@ -35,8 +37,8 @@ an inspector with a preview, and menus. S4 is implemented and in review.
 | S1 Core foundation (`CratesCore`, database, migrations, library list) | ✅ Done |
 | S2 Native file scanner, volumes, backups | ✅ Done: [notes](docs/ARCHITECTURE.md#s2-notes-2026-12-14) |
 | S3 App interface and navigation | ✅ Done: [notes](docs/ARCHITECTURE.md#s3-notes-2026-12-14) |
-| S4 Visual results: a reusable grid/list/thumbnail results view (folders first, then tags, filters, collections), Quick Look | Implemented, in review: [notes](docs/ARCHITECTURE.md#s4-notes-2026-12-14) |
-| S5 Tags: management, hierarchy, assignment | Planned |
+| S4 Visual results: a reusable grid/list/thumbnail results view (folders first, then tags, filters, collections), Quick Look | ✅ Done: [notes](docs/ARCHITECTURE.md#s4-notes-2026-12-14) |
+| S5 Tags: management, hierarchy, assignment | Implemented, in review: [notes](docs/ARCHITECTURE.md#s5-notes-2026-12-17) |
 | S6 Tag search and filters (AND / OR / NOT, type, location, dates) | Planned |
 | S7 Collections and saved searches | Planned |
 | S8 Metadata and advanced filtering | Planned |
@@ -47,10 +49,12 @@ an inspector with a preview, and menus. S4 is implemented and in review.
 
 The order and scope above are the approved [revised roadmap](docs/ARCHITECTURE.md#revised-roadmap-d10).
 
-Tag rules decided for S5: each tag has one parent; names are unique ignoring case and width (not accents); deleting a tag
-asks first, removes only that tag from its files (it is never moved onto another tag), moves its subtags to its parent or
-to the top level with their files intact, and can be undone exactly. Every tag change is one transaction and
-can be undone; full database backups are made before schema migrations (verified), not before ordinary tagging.
+Tag rules (S5): new changes give a tag one parent (tags stored with several are read and kept); names are unique ignoring
+case and width, not accents, among tags with the same disambiguation, aliases included; a selected tag shows its subtags'
+files too; deleting a tag asks first, removes only that tag from its files (it is never moved onto another tag), moves its
+subtags to its parent or to the top level with their files intact, and can be undone exactly. Every tag change is one
+transaction with exact Undo and Redo for the window's session; full database backups are made before schema migrations
+(verified), not before ordinary tagging. Details: [S5 notes](docs/ARCHITECTURE.md#s5-notes-2026-12-17).
 
 ## Repository layout
 
@@ -107,6 +111,10 @@ CRATES_BENCH_CONTENT=<folder> swift test -c release -Xswiftc -enable-testing --p
 # Builds a generated library in a new scratch folder (refuses ~/Library and existing folders), then benchmarks its result queries
 CRATES_DEV_DATA=<new folder> CRATES_DEV_CONTENT=<folder to index> swift test --package-path Packages/CratesCore --filter DevelopmentLibrary
 CRATES_BENCH_DATA=<data folder> CRATES_BENCH_LIBRARY=<library id> swift test -c release --package-path Packages/CratesCore --filter ResultBenchmark
+# Adds sample tags to a new development library (with CRATES_DEV_DATA and CRATES_DEV_CONTENT as above)
+CRATES_DEV_TAGS=<number of tags> …
+# Times tag operations on a generated library of 250 000 files, 5 000 tags and a million assignments
+CRATES_TAG_BENCH=1 swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter TagBenchmarkTests
 ```
 The app's scrolling benchmark runs a scripted scroll through the grid and the list and writes its measurements as JSON:
 `Crates.app/Contents/MacOS/Crates -CratesDataDirectory <data folder> -CratesBenchmark <output.json>` (it takes the window's

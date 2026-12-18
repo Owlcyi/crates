@@ -16,6 +16,8 @@ public enum ResultSource: Hashable, Sendable {
     case folder(FolderLocation)
     /// A fixed set of files, by id (a selection, a drop). Ids that no longer exist are left out.
     case files([Int64])
+    /// Files with this tag or any tag below it (D6: a parent finds its descendants' files).
+    case tag(Int64)
 }
 
 /// How a result set is ordered. Ties are broken by file id, so an order is always total and stable.
