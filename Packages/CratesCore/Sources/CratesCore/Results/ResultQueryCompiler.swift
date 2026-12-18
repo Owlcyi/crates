@@ -16,7 +16,8 @@ enum ResultQueryCompiler {
         let arguments: StatementArguments
     }
 
-    static func compile(_ query: ResultQuery) -> Statement {
+    /// A `.search` source must be prepared first (`SearchPlan.prepare`): its tag ids must exist.
+    static func compile(_ query: ResultQuery, searchPlan: SearchPlan = .sets) -> Statement {
         var conditions = ["f.status <> 'ignored'"]
         var arguments = StatementArguments()
 
@@ -54,6 +55,11 @@ enum ResultQueryCompiler {
                          OR tag_id IN (SELECT descendant_id FROM tag_closure WHERE ancestor_id = ?))
                 """)
             arguments += [id, id]
+        case .search(let search):
+            for (condition, values) in searchConditions(search, plan: searchPlan) {
+                conditions.append(condition)
+                arguments += values
+            }
         }
 
         if let filter = nameFilter(query.nameFilter) {
@@ -85,6 +91,9 @@ enum ResultQueryCompiler {
         }
         switch query.source {
         case .allFiles:
+            return Statement(sql: "SELECT id FROM files INDEXED BY \(index) ORDER BY \(order)", arguments: [])
+        case .search(let search) where search.isEmpty:
+            // An empty search matches every file: the same fast plan as All Files.
             return Statement(sql: "SELECT id FROM files INDEXED BY \(index) ORDER BY \(order)", arguments: [])
         case .recentlyAdded(let since) where query.sort.field == .dateAdded:
             return Statement(sql: "SELECT id FROM files INDEXED BY files_by_added WHERE added_at >= ? ORDER BY \(order)",

@@ -8,12 +8,20 @@ extension Library {
     /// `files(ids:)` for the rows on screen. Cancelling the calling task interrupts the query.
     public func resultSet(for query: ResultQuery) async throws -> ResultSet {
         let ids = try await database.read { db in
+            // A search drops tags deleted since it was made and chooses its plan first.
+            var query = query
+            var plan = ResultQueryCompiler.SearchPlan.sets
+            if case .search(let search) = query.source {
+                let (prepared, chosen) = try ResultQueryCompiler.SearchPlan.prepare(search, db)
+                query.source = .search(prepared)
+                plan = chosen
+            }
             if let scan = ResultQueryCompiler.indexScan(query) {
                 let ids = try Int64.fetchAll(db, sql: scan.sql, arguments: scan.arguments)
                 let ignored = try Set(Int64.fetchAll(db, sql: ResultQueryCompiler.ignoredIDs))
                 return ignored.isEmpty ? ids : ids.filter { !ignored.contains($0) }
             }
-            let statement = ResultQueryCompiler.compile(query)
+            let statement = ResultQueryCompiler.compile(query, searchPlan: plan)
             return try Int64.fetchAll(db, sql: statement.sql, arguments: statement.arguments)
         }
         return ResultSet(query: query, ids: ids)

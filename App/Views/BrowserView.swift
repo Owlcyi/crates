@@ -135,6 +135,12 @@ struct BrowserView: View {
             }
             Button("Add Folders", systemImage: "folder.badge.plus") { browser.isImportingFolders = true }
                 .help("Add folders or drives to this library")
+            Toggle(isOn: Binding(get: { browser.place == .search },
+                                 set: { on in if on { browser.showSearch() } else { browser.closeSearch() } })) {
+                Label("Search Library", systemImage: "line.3.horizontal.decrease.circle")
+            }
+            .disabled(library.phase != .ready)
+            .help(browser.place == .search ? "Close the search and go back" : "Search the library by tags, kind, location and date (⌥⌘F)")
         }
         ToolbarItem(placement: .primaryAction) {
             Button("Inspector", systemImage: "sidebar.trailing") { browser.isInspectorPresented.toggle() }

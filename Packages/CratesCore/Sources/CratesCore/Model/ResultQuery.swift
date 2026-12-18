@@ -18,6 +18,8 @@ public enum ResultSource: Hashable, Sendable {
     case files([Int64])
     /// Files with this tag or any tag below it (D6: a parent finds its descendants' files).
     case tag(Int64)
+    /// Files matching a search by tags (AND / OR / NOT, with descendants), kind, location and date.
+    case search(LibrarySearch)
 }
 
 /// How a result set is ordered. Ties are broken by file id, so an order is always total and stable.

@@ -185,6 +185,18 @@ struct TagContextMenu: View {
             Button("Move Down") { Task { await browser.reorderTag(id, by: 1) } }
                 .disabled(graph.siblings(under: graph.primaryParent(of: id)).last == id)
             Divider()
+            if browser.place == .search {
+                Button("Add to Search") { browser.searchFor(tag: id) }
+                    .disabled(browser.search.includedTags.contains(id))
+                Button("Exclude from Search") { browser.searchFor(tag: id, excluding: true) }
+                    .disabled(browser.search.excludedTags.contains(id))
+            } else {
+                Button("Search for Files Tagged “\(tag.name)”") {
+                    browser.search = LibrarySearch(includedTags: [id])
+                    browser.go(to: .search)
+                }
+            }
+            Divider()
             Button("Delete “\(tag.name)”…") { Task { await browser.confirmDeletion(of: id) } }
         }
     }

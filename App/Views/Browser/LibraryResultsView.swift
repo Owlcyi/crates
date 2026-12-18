@@ -1,7 +1,8 @@
 import CratesCore
 import SwiftUI
 
-/// A library-wide place (All Files, Untagged, Recently Added, Missing & Offline, a tag): the results
+/// A library-wide place (All Files, Untagged, Recently Added, Missing & Offline, a tag, the search,
+/// with its search bar on top): the results
 /// component, a scan banner while scanning, and the status bar. What each place means is only in
 /// its empty state; the results themselves come from the place's `ResultSource`.
 struct LibraryResultsView: View {
@@ -13,6 +14,9 @@ struct LibraryResultsView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScanBanner(library: library)
+            if place == .search {
+                SearchBar(browser: browser)
+            }
             ResultsView(model: browser.results) { empty }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             ResultsStatusBar(model: browser.results)
@@ -53,6 +57,19 @@ struct LibraryResultsView: View {
                 Label("No Files Tagged “\(library.tags.graph[id]?.name ?? "")”", systemImage: "tag")
             } description: {
                 Text("Drag files onto the tag in the sidebar, or select files and choose Tags (⌘T).")
+            }
+        case .search where browser.search.isEmpty && browser.filterText.isEmpty:
+            ContentUnavailableView("No Files Yet", systemImage: "magnifyingglass",
+                                   description: Text("Files appear here once the library’s folders are scanned."))
+        case .search:
+            ContentUnavailableView {
+                Label("No Matching Files", systemImage: "magnifyingglass")
+            } description: {
+                Text(browser.search.tagMatch == .all && browser.search.includedTags.count > 1
+                     ? "No file has all of these tags with these filters. Try Any, or remove a tag or filter."
+                     : "No file matches every tag and filter. Remove one to see more.")
+            } actions: {
+                Button("Clear Search") { browser.clearSearch() }
             }
         default:
             ContentUnavailableView("No Files", systemImage: "doc")

@@ -27,9 +27,11 @@ with a sidebar (All Files, Untagged, Recently Added, Missing & Offline, and the 
 list for every place (Quick Look, filter by name, drag out as copies, keyboard navigation), back/forward, a library overview,
 an inspector with a preview, and menus; tags (S5): a tag tree in the sidebar with counts, creating, renaming, colouring,
 moving and deleting tags (with exact undo), aliases, tagging one or many files from the inspector, ⌘T or by dropping them on
-a tag, and a tag's page showing its files and its subtags' files. S5 is implemented and in review.
+a tag, and a tag's page showing its files and its subtags' files; search (S6): find files by several tags at once (All or
+Any, each tag finding its subtags' files too, and tags to exclude), combined with kind, location and date filters, in the
+same grid and list (Library ▸ Search Library, ⌥⌘F). S6 is implemented and in review.
 **Next:** the [tag-first plan](docs/ARCHITECTURE.md#product-direction-tag-first-discovery-approved-2026-12-14), approved
-2026-12-14: tag search and filters (S6), and the rest below.
+2026-12-14: collections and saved searches (S7), and the rest below.
 
 | Milestone | Status |
 |---|---|
@@ -38,8 +40,8 @@ a tag, and a tag's page showing its files and its subtags' files. S5 is implemen
 | S2 Native file scanner, volumes, backups | ✅ Done: [notes](docs/ARCHITECTURE.md#s2-notes-2026-12-14) |
 | S3 App interface and navigation | ✅ Done: [notes](docs/ARCHITECTURE.md#s3-notes-2026-12-14) |
 | S4 Visual results: a reusable grid/list/thumbnail results view (folders first, then tags, filters, collections), Quick Look | ✅ Done: [notes](docs/ARCHITECTURE.md#s4-notes-2026-12-14) |
-| S5 Tags: management, hierarchy, assignment | Implemented, in review: [notes](docs/ARCHITECTURE.md#s5-notes-2026-12-17) |
-| S6 Tag search and filters (AND / OR / NOT, type, location, dates) | Planned |
+| S5 Tags: management, hierarchy, assignment | ✅ Done: [notes](docs/ARCHITECTURE.md#s5-notes-2026-12-17) |
+| S6 Tag search and filters (AND / OR / NOT, type, location, dates) | Implemented, in review: [notes](docs/ARCHITECTURE.md#s6-notes-2026-12-18) |
 | S7 Collections and saved searches | Planned |
 | S8 Metadata and advanced filtering | Planned |
 | S9 Duplicates and content identity | Planned |
@@ -55,6 +57,13 @@ files too; deleting a tag asks first, removes only that tag from its files (it i
 subtags to its parent or to the top level with their files intact, and can be undone exactly. Every tag change is one
 transaction with exact Undo and Redo for the window's session; full database backups are made before schema migrations
 (verified), not before ordinary tagging. Details: [S5 notes](docs/ARCHITECTURE.md#s5-notes-2026-12-17).
+
+Search rules (S6): a tag in a search finds files with that tag or any tag inside it, each file once; with several tags,
+All (the default) needs every one and Any needs at least one; an excluded tag leaves out files with it or any tag inside
+it, and wins over an included one; kind, location (a folder and everything in it) and date (modified, created or added)
+filters must also hold; a search with nothing set shows every file; tags deleted since are dropped from the search,
+with a notice that names them and offers Restore once Undo brings them back.
+Searching only reads the database. Details: [S6 notes](docs/ARCHITECTURE.md#s6-notes-2026-12-18).
 
 ## Repository layout
 
@@ -115,6 +124,8 @@ CRATES_BENCH_DATA=<data folder> CRATES_BENCH_LIBRARY=<library id> swift test -c 
 CRATES_DEV_TAGS=<number of tags> …
 # Times tag operations on a generated library of 250 000 files, 5 000 tags and a million assignments
 CRATES_TAG_BENCH=1 swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter TagBenchmarkTests
+# Times tag searches (AND / OR / NOT with kind, location and date filters) on a generated 250 000-file library
+CRATES_SEARCH_BENCH=1 swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter SearchBenchmarkTests
 ```
 The app's scrolling benchmark runs a scripted scroll through the grid and the list and writes its measurements as JSON:
 `Crates.app/Contents/MacOS/Crates -CratesDataDirectory <data folder> -CratesBenchmark <output.json>` (it takes the window's

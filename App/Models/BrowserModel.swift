@@ -14,6 +14,8 @@ enum SidebarItem: Hashable, Sendable {
     case folder(FolderLocation)
     /// A tag: its files and its subtags' files.
     case tag(Int64)
+    /// The window's search by tags, kind, location and date (`BrowserModel.search`).
+    case search
 
     var location: FolderLocation? {
         if case .folder(let location) = self { location } else { nil }
@@ -26,7 +28,7 @@ enum SidebarItem: Hashable, Sendable {
     /// Whether the files shown depend on tags, so they reload when tags change.
     var dependsOnTags: Bool {
         switch self {
-        case .untagged, .tag: true
+        case .untagged, .tag, .search: true
         default: false
         }
     }
@@ -48,6 +50,8 @@ enum SidebarItem: Hashable, Sendable {
         case .unavailable: .unavailable
         case .folder(let location): .folder(location)
         case .tag(let id): .tag(id)
+        // The browser supplies the search itself (`BrowserModel.source(for:)`).
+        case .search: .search(LibrarySearch())
         case .overview: nil
         }
     }
@@ -64,7 +68,7 @@ enum SidebarItem: Hashable, Sendable {
     fileprivate var defaultSort: ResultSort {
         switch self {
         case .folder, .unavailable, .overview: .name
-        case .allFiles, .untagged, .tag: .newestFirst
+        case .allFiles, .untagged, .tag, .search: .newestFirst
         case .recentlyAdded: .recentlyAddedFirst
         }
     }
@@ -128,6 +132,19 @@ final class BrowserModel {
     var filterText = "" {
         didSet { scheduleFilter() }
     }
+    /// The window's search (shown at `.search`). It stays when the window goes elsewhere, so Back
+    /// and the Search command return to it as it was.
+    var search = LibrarySearch() {
+        didSet {
+            guard search != oldValue else { return }
+            // An edit ends the notice about deleted tags; the pruning and Restore set it first.
+            if let removed = removedSearchTags, !removed.isCurrent(for: search) { removedSearchTags = nil }
+            rememberSearchTagNames()
+            searchChanged()
+        }
+    }
+    /// Tags deleted while in the search, for the search bar's notice (and Restore after Undo).
+    private(set) var removedSearchTags: RemovedSearchTags?
     /// The current folder's subfolders, shown above its files.
     private(set) var subfolders: [FolderSummary] = []
     /// Sidebar folders whose disclosure triangle is open.
@@ -145,6 +162,9 @@ final class BrowserModel {
 
     @ObservationIgnored private var sorts: [String: ResultSort] = [:]
     @ObservationIgnored private var filterTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    /// The names of the search's tags, kept so a deleted one can still be named.
+    @ObservationIgnored private var searchTagNames: [Int64: String] = [:]
 
     init(library: LibraryModel) {
         self.library = library
@@ -273,6 +293,15 @@ final class BrowserModel {
             return false
         }
         if history.current == nil { history.visit(.allFiles) }
+        // The search forgets deleted tags and removed folders (the results already leave them out),
+        // and remembers the tags for the search bar's notice.
+        var pruned = search
+        let removed = pruned.removeDeletedTags(known: { graph[$0] != nil }, roots: rootIDs, names: searchTagNames)
+        if pruned != search {
+            removedSearchTags = RemovedSearchTags.updating(removedSearchTags, removing: removed, leaving: pruned)
+            search = pruned
+        }
+        rememberSearchTagNames()
         if place != wasShowing { didMove() }
     }
 
@@ -390,9 +419,14 @@ final class BrowserModel {
         results.sort(by: sort)
     }
 
-    private func showResults(revealing file: Int64? = nil) {
-        guard let place, let source = place.resultSource else { return }
-        results.show(ResultQuery(source: source, sort: rememberedSort, nameFilter: filterText), revealing: file)
+    private func showResults(revealing file: Int64? = nil, refining: Bool = false) {
+        guard let place, let source = source(for: place) else { return }
+        results.show(ResultQuery(source: source, sort: rememberedSort, nameFilter: filterText), revealing: file, refining: refining)
+    }
+
+    /// What a place shows; the search place shows the window's search.
+    private func source(for place: SidebarItem) -> ResultSource? {
+        place == .search ? .search(search) : place.resultSource
     }
 
     /// Typing filters after a short pause, so a query doesn't run for every keystroke.
@@ -415,6 +449,77 @@ final class BrowserModel {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             showResults()
+        }
+    }
+
+    // MARK: - Search
+
+    /// Opens the search. From a tag or a folder it starts a new search for that tag or within that
+    /// folder; from anywhere else it shows the window's search as it was left.
+    func showSearch() {
+        guard place != .search else { return }
+        if let tag = place?.tagID {
+            search = LibrarySearch(includedTags: [tag])
+        } else if let location = currentLocation {
+            search = LibrarySearch(location: location)
+        }
+        go(to: .search)
+    }
+
+    /// Adds a tag to the search (opening it), or, with `excluding`, leaves its files out.
+    func searchFor(tag: Int64, excluding: Bool = false) {
+        // Edited first, so opening the search shows it already edited (one query, no flash of the old one).
+        if excluding { search.exclude(tag) } else { search.include(tag) }
+        if place != .search { go(to: .search) }
+    }
+
+    func clearSearch() {
+        search = LibrarySearch()
+    }
+
+    /// Puts deleted tags that exist again (after Undo) back in the search where they were.
+    func restoreRemovedSearchTags() {
+        guard let removed = removedSearchTags else { return }
+        let (restored, rest) = removed.restore(into: search, exists: { library.tags.graph[$0] != nil })
+        removedSearchTags = rest
+        search = restored
+    }
+
+    func dismissRemovedSearchTags() {
+        removedSearchTags = nil
+    }
+
+    /// Tag names as they are now, for the search's tags (renames included).
+    private func rememberSearchTagNames() {
+        let graph = library.tags.graph
+        var names: [Int64: String] = [:]
+        for id in search.includedTags + search.excludedTags {
+            names[id] = graph[id]?.name ?? searchTagNames[id]
+        }
+        searchTagNames = names
+    }
+
+    /// Closes the search (the toolbar button): back to the place before it, past any earlier visit
+    /// to the search that pruned history left next to it; All Files when there is none. Forward
+    /// returns to the search.
+    func closeSearch() {
+        guard place == .search else { return }
+        selectionCleared = false
+        while history.current == .search, history.canGoBack { history.goBack() }
+        if history.current == .search { history.visit(.allFiles) }
+        didMove()
+    }
+
+    /// Edits show after a short pause, so clicking several kinds or typing quickly runs one query;
+    /// the selected files that still match stay selected.
+    private func searchChanged() {
+        searchTask?.cancel()
+        guard place == .search else { return }
+        searchTask = Task {
+            try? await Task.sleep(for: .milliseconds(80))
+            // Leaving the search during the pause shows that place instead; it must not inherit this.
+            guard !Task.isCancelled, place == .search else { return }
+            showResults(refining: true)
         }
     }
 
@@ -472,6 +577,7 @@ final class BrowserModel {
         case .overview, nil: library.name
         case .folder(let location): location.name ?? library.root(location.rootID)?.name ?? library.name
         case .tag(let id): library.tags.graph.displayName(of: id)
+        case .search: String(localized: "Search")
         }
     }
 

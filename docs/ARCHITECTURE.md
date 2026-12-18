@@ -1,6 +1,6 @@
 # Crates: Architecture
 
-Status: v0.7 (2026-12-17) · **Native macOS app for tag-based file discovery** · S0–S4 complete, S5 implemented (in review) · [tag-first product direction and roadmap](#product-direction-tag-first-discovery-approved-2026-12-14) approved
+Status: v0.8 (2026-12-18) · **Native macOS app for tag-based file discovery** · S0–S5 complete, S6 implemented (in review) · [tag-first product direction and roadmap](#product-direction-tag-first-discovery-approved-2026-12-14) approved
 Stack: Swift 6 · SwiftUI + AppKit · Swift Concurrency · GRDB on SQLite (FTS5). Planned: QuickLookThumbnailing, FSEvents.
 
 This is the single architecture reference for Crates. Related documents:
@@ -356,8 +356,9 @@ External drives:
   then offers to apply the same path change to its siblings.
 
 ### 2.7 Search and smart collections
-*Planned (S6–S7). Today the schema's `fts_names` table is kept up to date by the scanner. The measured compilation strategy,
-default semantics and revised targets are in [Search architecture](#search-architecture); they refine this section.*
+*S6 implements a structured search (tags with All / Any / Exclude, kind, location, date) rather than the full AST and text
+syntax below; see the [S6 notes](#s6-notes-2026-12-18). The measured compilation strategy, default semantics and revised
+targets are in [Search architecture](#search-architecture); they refine this section. Saved searches are S7.*
 
 **Query AST** (Swift `indirect enum Query: Codable`, stored as versioned JSON in `collections.query`):
 ```
@@ -1108,10 +1109,207 @@ Problems found and fixed during these checks:
 - Sidebar rows scrolled under the Add Folders bar; the bars now cover them.
 - The tag editor sheet had no visible title.
 
+## S6 notes (2026-12-18)
+S6 adds search by tags (AND / OR / NOT through the hierarchy) with kind, location and date filters, shown in the S4 results
+component. No schema change and no migration: everything reads the v2 tables and indexes.
+
+### Components
+- **`LibrarySearch`** (CratesCore, `Search/`): a value holding included tags with `tagMatch` (`.all` or `.any`), excluded
+  tags, kinds, a location and a date range, with `include`, `exclude`, `remove` and `removeUnknown` for editing.
+- **`ResultSource.search(LibrarySearch)`**: one more source, so the grid, list, thumbnails, Quick Look, drag-out, selection,
+  sorting and paging work unchanged. The grid and list know nothing about searches.
+- **`ResultQueryCompiler+Search`**: the SQL, and `SearchPlan.prepare`, which drops tags that no longer exist and chooses how
+  each set of tags is evaluated (below). `Library.resultSet` prepares a search, then compiles it as before: the result is
+  the full ordered list of matching ids, and rows are loaded a page at a time (S4).
+- **App:** `SidebarItem.search`, `BrowserModel.search` (the window's search) and `SearchBar` above the results. The only
+  change to the results component is `ResultsModel.show(_:refining:)`: a host can say a new source refines the one shown,
+  so the selected files that still match stay selected and the scroll position holds.
+
+### Semantics
+| Search | Finds |
+|---|---|
+| Animals | files tagged Animals, or any tag inside it (Cat, Kitten, Dog), each file once |
+| Cat **and** Dog (All, the default) | files with something under Cat and something under Dog |
+| Animals **and** Cat | the same as Cat: everything under Cat is also under Animals |
+| Dog **or** Paris (Any) | files with something under either |
+| Animals, **not** Cat | files under Animals with nothing under Cat (a file tagged Kitten and Dog is left out) |
+| **not** Places | every file except those under Places, Paris included |
+| Cat, not Cat | nothing: exclusion wins |
+| Places, images, in "Trips", modified in the last 30 days | every constraint must hold |
+| nothing set | every file, as All Files (and the same fast plan) |
+
+- Kinds: any of those chosen. A file with no stored kind counts as Other.
+- Location: a root, or a folder and every folder inside it ("Trips" includes "Trips/Paris", not "Trips2").
+- Date: modified (`mtime`), created (`btime`) or added (`added_at`), from a start (inclusive) to an end (exclusive). Files
+  without that date never match a range on it (some files have no creation date).
+- The toolbar's Filter by Name still applies on top, as everywhere.
+- **Stale searches:** a tag deleted after it was added to a search is dropped, as if never chosen, rather than making an
+  AND match nothing. Renamed tags keep matching (searches hold ids). Moving a tag changes what its old and new ancestors
+  find at once. The window also removes deleted tags and removed folders from the search it shows, and says so (below).
+- Ignored files are never found.
+
+### SQL and plans
+Every value is bound; id and kind lists travel as one JSON array each (`json_each`), so the SQL text depends only on which
+constraints are set and on the plan. A tag term expands through `tag_closure` (plus its own id, so a missing self row
+changes nothing).
+- **AND of several tags:** assignments in the terms' subtrees grouped by file, kept when they reach every term:
+  `GROUP BY file_id HAVING COUNT(DISTINCT term) = n`. A tag below two terms counts for both.
+- **OR, a single tag, and NOT** each use one set of tags, evaluated in one of two ways:
+  - *Set:* `f.id [NOT] IN (SELECT file_id FROM file_tags WHERE tag_id IN subtrees)`. It reads only the matching assignments
+    (through `file_tags_by_tag`), so its cost grows with them: 0.2 ms for a leaf, 22 ms for a tag reaching 43 000 files,
+    256 ms for tags covering 900 000 assignments.
+  - *Per file:* `[NOT] EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND +ft.tag_id IN subtrees)`, which checks
+    each file's own few tags. It costs 60–130 ms whatever the terms, so it wins only for very broad ones. The `+` matters:
+    without it SQLite probes the primary key once per tag in the set for every file (seconds).
+  - `prepare` counts the matching assignments, stopping at twice the number of files, and chooses *per file* past that
+    (the measured crossover). The count costs at most 9 ms at 250 000 files. Tests force each plan and compare.
+- Kind uses `files_by_kind`'s column; location the `(root_id, rel_path)` range; dates compare stored milliseconds.
+- No in-memory index was needed: every measured search meets its target in SQLite (below).
+
+### Performance
+`SearchBenchmarkTests` (opt-in, `CRATES_SEARCH_BENCH=1`, release build). **Generated data**, not a real library, built in a
+temporary folder:
+- 250 000 files in 2 roots and 400 folders, 60 % images and the rest videos, PDFs, documents, audio and other, with dates
+  spread over 5 years (10 % without a creation date);
+- 5 020 tags (20 top-level × 10 × 24 leaves), 4 leaf tags on 90 % of files, plus "Photos" (60 % of files), "Big"
+  (100 000) and "Favourites" (5 %): 1 159 063 assignments;
+- no `ANALYZE`, like a real library.
+
+Each figure is the median of 7 runs on an M-series Mac (SQLite 3.54), timed from the call to the returned ids (the full
+ordered list, newest first, as the app asks):
+
+| Typical search (target < 100 ms) | Matches | Median |
+|---|---|---|
+| One leaf tag | 210 | 0.2 ms |
+| One top-level tag (240 descendants) | 42 731 | 22 ms |
+| Two top-level tags, AND | 7 365 | 21 ms |
+| Top-level tag AND a leaf elsewhere | 0 | 9 ms |
+| Three leaves, AND | 0 | 0.2 ms |
+| Parent AND its own child | 4 686 | 13 ms |
+| Big (100 000) AND a top-level tag | 17 243 | 31 ms |
+| Photos (150 000) AND Favourites | 12 500 | 38 ms |
+| Top-level tag NOT Big | 26 427 | 31 ms |
+| Tag NOT a sibling | 3 867 | 4 ms |
+| Top-level tag, images, modified in the last year | 5 449 | 18 ms |
+| Big AND images | 60 000 | 24 ms |
+| Top-level tag in one folder and below | 156 | 11 ms |
+| Favourites, videos or PDFs, NOT a top-level tag | 0 | 20 ms |
+| Two top-level tags, OR | 81 212 | 43 ms |
+
+| Broad search (target < 250 ms) | Matches | Median |
+|---|---|---|
+| OR of 10 top-level tags | 212 416 | 152 ms |
+| OR of all 20 top-level tags | 225 000 | 116 ms |
+| Photos OR Big | 190 000 | 66 ms |
+| NOT Big | 150 000 | 58 ms |
+| NOT Photos, NOT Favourites | 100 000 | 58 ms |
+| Images only | 150 000 | 39 ms |
+| Added in the last 30 days | 19 375 | 18 ms |
+| Photos AND Big, NOT Favourites | 55 000 | 64 ms |
+| OR of 10 top-level tags, images, last year | 25 960 | 129 ms |
+| Empty search (every file) | 250 000 | 12 ms |
+
+| Other | Median |
+|---|---|
+| The same search sorted by name / size / kind | 46 / 45 / 47 ms |
+| With Filter by Name on top ("file-12", 1 124 matches) | 45 ms |
+| Tag suggestions while typing (target < 16 ms) | 9.6 ms |
+| First page of rows (200 files) | 0.4 ms |
+
+Before the plan choice, the OR of all 20 top-level tags took 239 ms (worst 245 ms). Real libraries have not been measured
+(D9): their shape decides whether S11 needs the `TagIndex` upgrade path.
+
+### Interface
+- **Opening it:** Library ▸ Search Library (⌥⌘F) or the toolbar's search button. From a tag it starts a search for that tag;
+  from a folder, a search within it; from anywhere else it shows the window's search as it was left. A tag's context menu
+  offers Search for Files Tagged "…" (and, while searching, Add to Search and Exclude from Search). A tag dragged from the
+  sidebar onto the search bar joins it.
+- **The search bar** above the results shows every constraint:
+  - All / Any (enabled with two tags or more);
+  - the tags as chips: excluded ones struck through with a minus, and each chip's menu switches it between included and
+    excluded;
+  - a field with suggestions (names, aliases and paths, ↑↓ and Return). Typing "-" first excludes the tag, and Delete in
+    the empty field removes the last tag;
+  - Kind (several at once), In (Anywhere, a root, or the folder the search started in), and Date (Modified, Created or
+    Added; Today, Last 7 Days, Last 30 Days, Last 12 Months, This Year, or a custom range of days);
+  - Clear.
+- Edits show after 80 ms, keep the selected files that still match and the scroll position, and never navigate. Back
+  leaves the search, and Forward or ⌥⌘F returns to it unchanged.
+- Empty states say why nothing matches and offer Clear Search.
+- **Deleted tags:** when tags in the search are deleted, a notice at the top of the search bar names them and, if no
+  tags are left, says the search now shows all files (or every file matching its other filters). The semantics don't
+  change: the tags are gone from the search. Once they exist again (Undo of the deletion), the notice offers Restore,
+  which puts each back in its list (included or excluded) at its position, keeping every other constraint; tags still
+  deleted stay in the notice. Its close button or any edit of the search ends it. Several deletions add to one notice.
+  The record is `RemovedSearchTags` (CratesCore); the browser keeps the search's tag names so a deleted one can be named.
+
+### Deviations and limitations
+- **No text syntax and no nested groups.** The roadmap's S6 row planned a full `Query` AST and a typed syntax
+  (`#cat -#archived kind:image`). S6 implements the structured search the approved semantics describe: one AND/OR group of
+  tags, exclusions, and filters. The field takes a leading "-" to exclude. A nested AST and a parser can be added when
+  saved searches or a rule builder (S7) need them; `LibrarySearch` would become one of its forms.
+- **Filters offered:** kind, location and date. Size, extension and status exist in the schema but aren't offered (status
+  has its own place, Missing & Offline); dimensions, duration and rating aren't filled by the scanner yet (S8).
+- **Location** offers roots, and the folder a search was started from; choosing any folder from the search bar is not yet
+  possible.
+- **Dates** are absolute once chosen: "Last 7 Days" is stored as a start date; saved relative dates are S7.
+- **Live results:** results reload after scans and tag changes, as in S4 and S5, rather than through `ValueObservation`.
+- **No search history.** One search per window, kept for the window's session.
+
+### Tests
+- `SearchTests` (20 tests):
+  - AND, OR and NOT; parents and descendants; several parents; a parent with its own child; duplicates;
+  - include and exclude combinations, and exclusion winning;
+  - kinds (with files that have no kind), locations (subfolders, a sibling with the same prefix, other roots), and dates
+    (open and closed ranges, files without a creation date);
+  - every constraint together, and with the name filter;
+  - empty and cleared searches against All Files in four orders;
+  - deleted and renamed tags, moved tags, pruning, ignored files; sorting and pages;
+  - SQL that never contains values;
+  - the plan choice;
+  - 300 random searches on a random tree, each compared with a direct evaluation over the tag graph under both plans.
+- `SearchRemovedTagsTests` (9 tests): the notice after deleting the only tag, several tags, and tags one after
+  another in different orders; Restore putting tags back exactly, only those that exist again, without duplicates; an
+  edit ending the notice; a removed folder alone giving none; and delete, Undo and Restore against a library database.
+- `SearchLegacyCompatibilityTests`: the legacy fixture's Holiday ⊃ Beach found as the legacy app's own query finds it;
+  the schema stays at v2.
+- `SearchBenchmarkTests` (opt-in), above.
+
+### Interactive verification
+Checked with scripted input on a copy of a scratch library (106 files of 13 types, 14 tags in three levels, 66
+assignments), opened with `-CratesDataDirectory`. After each step, the count shown was compared with the same search
+written by hand in SQL on the database, read-only.
+- ⌥⌘F from All Files opens an empty search showing all 106 files.
+- Typing "nat" suggests Nature, and Return adds it. "-for" then excludes Forests: 9 files.
+- Adding Places gives 1 file with All and 23 with Any; Kind ▸ Images gives 18.
+- Removing a tag keeps the selected file selected ("1 of 22 files selected").
+- A chip's menu switches Places to excluded: 11. The file that no longer matched left the selection.
+- Back goes to All Files; Forward returns to the search unchanged.
+- ⌥⌘F from a tag starts a search for it (Recipes, 10); from a folder, a search within it.
+- The tag context menu's Add to Search, with Recipes AND To Review, gives 0 files and the empty state.
+- Deleting To Review while it is in the search drops its chip, and the search shows Recipes again. Undo restores the tag
+  tables exactly.
+- Modified: Today gives 0 and Last 7 Days gives 10 (the files date from the day before).
+- In the search, list view, the inspector and Quick Look (⌘Y) work, and Clear resets every filter.
+- Removing Favourites from a file in the inspector takes it out of a Favourites search at once (7 to 6, and the badge too).
+  Undo puts it back.
+- Searching never wrote to the database: the tag tables were unchanged and the WAL stayed empty until a tag was changed.
+- Deleted-tag notice (on a fresh copy):
+  - Deleting Recipes, the search's only tag: the notice names it and says the search shows all files (106); no Restore.
+  - Undo: Restore appears; Restore brings back the chip and the 10 files.
+  - Recipes AND Favourites NOT To Review (1 file): deleting Favourites, then To Review, gives one notice naming both.
+    One Undo brings back To Review; Restore returns it as excluded, and the notice keeps Favourites, without Restore.
+    A second Undo and Restore return the search exactly, 1 file.
+  - The close button dismisses it; after Undo it doesn't return and the tag isn't added back.
+  - Recipes with Kind: Documents, then deleting Recipes: the notice says the search no longer filters by tag and shows
+    every file matching its other filters (29). Clear ends it.
+  - After the Undos the tag tables were identical to the start.
+
 ## Product direction: tag-first discovery (approved 2026-12-14)
 *Status: approved 2026-12-14, with the amendments recorded in [Decisions](#decisions-approved-2026-12-14) (D3, D5, D7) and the
 [backup and undo policy](#backup-and-undo-policy). Tag management (S5) is implemented; see
-[S5 notes](#s5-notes-2026-12-17). Discovery by tags (S6) and later milestones are not yet.*
+[S5 notes](#s5-notes-2026-12-17); search by tags (S6) is implemented, see [S6 notes](#s6-notes-2026-12-18). Collections (S7) and
+later milestones are not yet.*
 
 ### What Crates is
 Crates is a native macOS app for **organising and discovering files through tags**. The workflow it is built around:
@@ -1348,8 +1546,8 @@ Approved; replaces the original S4–S11 in §3.2.
 | # | Milestone | Scope | Done when |
 |---|---|---|---|
 | **S4** (implemented, in review) | Visual results | The reusable [results component](#results-component-s4-requirement): `ResultSource` (folder, All Files, Untagged, Missing & Offline; fixed id lists) → `ResultSet` of file ids → paged row loading; `NSCollectionView` grid; `NSTableView` list; `ThumbnailService` (Quick Look thumbnails, memory + disk cache); Quick Look on Space; inspector preview; drag out; sidebar restructured into Library and Locations, both opening the grid. Afterwards the legacy app is frozen (D3) | All Files at 250 k scrolls smoothly; offline files show cached thumbnails; the grid and list contain no folder- or tag-specific code |
-| **S5** (implemented, in review) | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
-| **S6** | Tag search and filters | Full `Query` AST, compiler, text syntax parser; search tokens; All/Any/Exclude; kind, extension, location, status, size, date and name filters; live results (GRDB `ValueObservation`); query benchmarks in the test suite | The D11 targets hold at 250 k files |
+| **S5** ✅ | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
+| **S6** (implemented, in review; see [S6 notes](#s6-notes-2026-12-18) for what differs) | Tag search and filters | Full `Query` AST, compiler, text syntax parser; search tokens; All/Any/Exclude; kind, extension, location, status, size, date and name filters; live results (GRDB `ValueObservation`); query benchmarks in the test suite | The D11 targets hold at 250 k files |
 | **S7** | Collections and saved searches | Manual collections (ordered, nested); smart collections = saved `Query`; sidebar Collections section | A search saved as a smart collection round-trips exactly |
 | **S8** | Metadata and advanced filtering | Background metadata jobs (dimensions, duration, pages); rating and note; custom fields; rule-builder UI over the same AST; richer previews (PDFKit, AVKit, text) | Every filter in the rule builder is indexable and < 100 ms |
 | **S9** | Duplicates and content identity | Background `quick_hash` / `full_hash`; duplicate finder (review only); hash-based relinking (cascade step 2), so tags follow files across drives | A file copied to another drive and deleted from the first keeps its tags after a rescan |

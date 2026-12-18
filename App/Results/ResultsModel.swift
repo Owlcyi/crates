@@ -100,10 +100,11 @@ final class ResultsModel {
 
     /// Shows a query's results. A different source starts with an empty selection (or `revealing`
     /// a file, selected and scrolled to); the same source (another order, a filter, a rescan) keeps
-    /// the selected files that are still there.
-    func show(_ newQuery: ResultQuery, revealing file: Int64? = nil) {
+    /// the selected files that are still there. So does a `refining` change: the host says the new
+    /// source narrows or widens the one shown (an edited search) rather than going somewhere else.
+    func show(_ newQuery: ResultQuery, revealing file: Int64? = nil, refining: Bool = false) {
         guard newQuery != query || file != nil else { return }
-        let sameSource = query?.source == newQuery.source
+        let sameSource = query?.source == newQuery.source || (refining && query != nil)
         query = newQuery
         if !sameSource {
             selection = []

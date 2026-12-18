@@ -46,6 +46,10 @@ struct CratesCommands: Commands {
             Button("Filter by Name") { browser?.wantsSearchFocus = true }
                 .keyboardShortcut("f")
                 .disabled(browser == nil)
+            // By tags, kind, location and date across the library; from a tag or a folder, starts there.
+            Button("Search Library") { browser?.showSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+                .disabled(browser?.library.phase != .ready)
         }
 
         CommandGroup(before: .toolbar) {
