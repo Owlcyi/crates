@@ -20,6 +20,9 @@ enum ResultQueryCompiler {
     static func compile(_ query: ResultQuery, searchPlan: SearchPlan = .sets) -> Statement {
         var conditions = ["f.status <> 'ignored'"]
         var arguments = StatementArguments()
+        // A collection's files come from its memberships (primary key range), which also give
+        // Collection Order.
+        var from = "files f"
 
         switch query.source {
         case .allFiles:
@@ -60,6 +63,10 @@ enum ResultQueryCompiler {
                 conditions.append(condition)
                 arguments += values
             }
+        case .collection(let id):
+            from = "collection_items ci JOIN files f ON f.id = ci.file_id"
+            conditions.insert("ci.collection_id = ?", at: 0)
+            arguments = [id] + arguments
         }
 
         if let filter = nameFilter(query.nameFilter) {
@@ -67,7 +74,9 @@ enum ResultQueryCompiler {
             arguments += filter.arguments
         }
 
-        let sql = "SELECT f.id FROM files f WHERE " + conditions.joined(separator: " AND ") + " ORDER BY " + order(query.sort)
+        let inCollection = if case .collection = query.source { true } else { false }
+        let sql = "SELECT f.id FROM \(from) WHERE " + conditions.joined(separator: " AND ") + " ORDER BY "
+            + order(query.sort, inCollection: inCollection)
         return Statement(sql: sql, arguments: arguments)
     }
 
@@ -87,7 +96,7 @@ enum ResultQueryCompiler {
         case .dateModified: (index, order) = ("files_by_mtime", "mtime \(direction), id \(direction)")
         case .dateAdded: (index, order) = ("files_by_added", "added_at \(direction), id \(direction)")
         case .size: (index, order) = ("files_by_size", "size \(direction), id \(direction)")
-        case .kind: return nil
+        case .kind, .collectionOrder: return nil
         }
         switch query.source {
         case .allFiles:
@@ -105,9 +114,13 @@ enum ResultQueryCompiler {
 
     static let ignoredIDs = "SELECT id FROM files WHERE status = 'ignored'"
 
-    static func order(_ sort: ResultSort) -> String {
+    static func order(_ sort: ResultSort, inCollection: Bool = false) -> String {
         let direction = sort.ascending ? "ASC" : "DESC"
         return switch sort.field {
+        // Rows without a position (written by other tools) come last, by file id.
+        case .collectionOrder where inCollection:
+            "ci.position IS NULL, ci.position \(direction), f.id \(direction)"
+        case .collectionOrder: "f.added_at + 0 \(direction), f.id \(direction)"
         case .name: "f.name COLLATE NOCASE \(direction), f.id \(direction)"
         // Kind groups, then names in ascending order inside each group.
         case .kind: "COALESCE(f.kind, 'other') \(direction), f.name COLLATE NOCASE, f.id"

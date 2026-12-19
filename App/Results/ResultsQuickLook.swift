@@ -126,9 +126,25 @@ enum ResultsInteraction {
         let extra = model.actions.extraMenuItems(files)
         if !extra.isEmpty {
             menu.addItem(.separator())
-            for item in extra { menu.addItem(ClosureMenuItem(item.title, enabled: true, action: item.action)) }
+            for item in extra { menu.addItem(menuItem(item)) }
         }
         return menu
+    }
+
+    private static func menuItem(_ item: ResultsMenuItem) -> NSMenuItem {
+        if item.isSeparator { return .separator() }
+        guard let children = item.children else { return ClosureMenuItem(item.title, enabled: item.enabled, action: item.action) }
+        let parent = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: item.title)
+        submenu.autoenablesItems = false
+        for child in children { submenu.addItem(menuItem(child)) }
+        parent.submenu = submenu
+        return parent
+    }
+
+    /// Delete or Forward Delete on the selection: what it means is the host's (`ResultsActions.delete`).
+    static func deleteSelection(model: ResultsModel) {
+        if !model.actions.delete(model.selection) { NSSound.beep() }
     }
 }
 

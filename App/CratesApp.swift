@@ -3,6 +3,8 @@ import SwiftUI
 
 @main
 struct CratesApp: App {
+    /// Asks before quitting with unsaved saved-search edits.
+    @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @State private var store = LibraryStore(dataDirectory: CratesApp.dataDirectory(), cacheDirectory: CratesApp.cacheDirectory())
 
     var body: some Scene {

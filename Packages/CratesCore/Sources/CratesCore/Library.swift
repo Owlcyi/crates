@@ -62,11 +62,13 @@ public final class Library: Sendable {
                     ? "\(path) is already in this library"
                     : "\(path) overlaps a folder already in this library")
             }
+            // An explicit id from the high-water mark: never one a removed folder had.
+            let id = try IDHighWater.next(.roots, db)
             try db.execute(sql: """
-                INSERT INTO roots (volume_id, rel_path, display_name, bookmark, status, added_at)
-                VALUES (?, ?, ?, ?, 'online', ?)
-                """, arguments: [volumeID, relativePath, name, bookmark, now])
-            return db.lastInsertedRowID
+                INSERT INTO roots (id, volume_id, rel_path, display_name, bookmark, status, added_at)
+                VALUES (?, ?, ?, ?, ?, 'online', ?)
+                """, arguments: [id, volumeID, relativePath, name, bookmark, now])
+            return id
         }
         return try await roots().first { $0.id == id }!
     }

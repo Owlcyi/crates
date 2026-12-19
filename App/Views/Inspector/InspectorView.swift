@@ -105,6 +105,9 @@ struct InspectorView: View {
             Section("Tags") {
                 TagAssignmentEditor(browser: browser, ids: [file.id])
             }
+            Section("Collections") {
+                CollectionMembershipEditor(browser: browser, ids: [file.id])
+            }
             Section("Information") {
                 if file.status != .ok {
                     LabeledContent("Status") {
@@ -230,6 +233,9 @@ private struct MultipleFilesDetails: View {
             }
             Section("Tags") {
                 TagAssignmentEditor(browser: browser, ids: ids.sorted())
+            }
+            Section("Collections") {
+                CollectionMembershipEditor(browser: browser, ids: ids.sorted())
             }
             Section("Information") {
                 LabeledContent("Files", value: ids.count.formatted())

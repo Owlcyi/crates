@@ -185,11 +185,11 @@ struct TagContextMenu: View {
             Button("Move Down") { Task { await browser.reorderTag(id, by: 1) } }
                 .disabled(graph.siblings(under: graph.primaryParent(of: id)).last == id)
             Divider()
-            if browser.place == .search {
+            if browser.place?.isSearch == true {
                 Button("Add to Search") { browser.searchFor(tag: id) }
-                    .disabled(browser.search.includedTags.contains(id))
+                    .disabled(browser.activeSearch.includedTags.contains(id))
                 Button("Exclude from Search") { browser.searchFor(tag: id, excluding: true) }
-                    .disabled(browser.search.excludedTags.contains(id))
+                    .disabled(browser.activeSearch.excludedTags.contains(id))
             } else {
                 Button("Search for Files Tagged “\(tag.name)”") {
                     browser.search = LibrarySearch(includedTags: [id])
@@ -237,7 +237,7 @@ enum TagDrop {
 
 /// Gathers the URLs of a drop as their providers deliver them, then hands them over once.
 @MainActor
-private final class DroppedURLs {
+final class DroppedURLs {
     private var remaining: Int
     private var urls: [URL] = []
     private let completion: ([URL]) -> Void

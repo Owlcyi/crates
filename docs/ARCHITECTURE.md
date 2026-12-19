@@ -1305,6 +1305,167 @@ written by hand in SQL on the database, read-only.
     every file matching its other filters (29). Clear ends it.
   - After the Undos the tag tables were identical to the start.
 
+## S7 notes (2026-12-18)
+S7 adds manual collections and saved searches: two separate product concepts with separate models, stored in the v2
+`collections` table that the schema already had. **No schema change and no migration.** Decisions approved 2026-12-18
+(S7 proposal, update 1).
+
+### Storage
+| | Collection | Saved search |
+|---|---|---|
+| `collections.kind` | `manual` | `smart` |
+| Contents | its files, in `collection_items` (`position` = Collection Order) | none: criteria in `collections.query` (JSON, below) |
+| `collections.sort` | unused (Collection Order is the default sort in a collection) | the saved sort, as `ResultSort` JSON |
+| Sidebar | Collections section, after Tags | Saved Searches section, under Library (shown once there is one) |
+
+- Both are flat (`parent_id` stays NULL); rows of kind `folder` or with other kinds, written by other tools, are ignored.
+- Names follow the tag rules (`TagName`: normalised, unique ignoring case and width) **within each kind**: a collection
+  and a saved search may share a name.
+- `position` orders each sidebar section; moves renumber the section.
+- One write path (`Library+Collections`, `Library+SavedSearches`): every change is one transaction that returns exact Undo
+  and Redo states (`CollectionRestorePoint`: the scoped `collections` rows and memberships, restored by upsert, never
+  `INSERT OR REPLACE`, which would cascade). Undo of a deleted collection brings back its files in order, skipping files no
+  longer in the library.
+- Membership reads probe the primary key `(collection_id, file_id)`: the v2 schema has no index on `file_id`, and the IN
+  form (`collection_id IN (…) AND file_id IN (…)`) lets SQLite use the key where a join scanned every membership.
+
+### Id high-water marks
+Tags, roots and collections have `INTEGER PRIMARY KEY` ids without AUTOINCREMENT, so SQLite gives a new row `MAX(id) + 1`
+and deleting the newest row frees its id. Anything that keeps an id (a saved search naming a tag or a folder, an Undo in
+another window) could then reach a different row. Crates keeps one mark per table in the existing `meta` table
+(`crates.next_tags_id`, `crates.next_roots_id`, `crates.next_collections_id`):
+- `createTag`, `addRoot` and every collection insert take `max(mark, MAX(id) + 1)` as an explicit id and raise the mark,
+  in the same transaction.
+- Undo and Redo restore rows with their own ids (all below the mark) and never write the mark, so it never moves back.
+- Saving a search raises the tag and root marks over every id in use (`cover`), so ids in libraries written before S7 (or
+  by the legacy app, which reuses `MAX(id) + 1` for roots) are protected from then on.
+- S5 behaviour that changed on purpose: a tag created after the newest tag was deleted no longer gets its id (the S5 test
+  that recorded SQLite's reuse now checks the opposite).
+
+### Saved-search criteria (`SavedSearchQuery`, JSON version 1)
+```json
+{"version": 1, "description": "…", "tagMatch": "all",
+ "includedTags": [{"id": 5, "created": 1797528409487, "name": "Nature"}], "excludedTags": [],
+ "kinds": ["image"],
+ "location": {"root": {"id": 1, "added": 1797528409481, "volume": "<volume UUID>", "path": "<root path on the volume>",
+                       "name": "Sample Files"},
+              "path": "Audio", "anchors": [{"file": 1, "path": "forest-ambience.m4a"}]},
+ "date": {"field": "modified", "preset": "last7Days"}}
+```
+- **Tags by identity:** id plus `created_at`; the name is what it was, shown when the tag is missing. Same id and
+  `created_at` with another name is a rename (still the tag). Anything else is missing.
+- **Folders by identity:** the root must match id, `added_at`, volume UUID and path; otherwise the location is missing.
+  Up to 16 **anchor** files (oldest ids in the folder at save time) record where the folder's files were; files keep their
+  ids when moved or renamed (S2), so anchors find a renamed folder.
+- **Dates:** presets (Today, Last 7 Days, Last 30 Days, Last 12 Months, This Year) are stored as presets and worked out
+  each time the search runs, from local midnight; custom ranges are stored as fixed milliseconds. The window's own search
+  (S6) now uses the same relative presets.
+- A newer `version` or unreadable JSON makes the saved search match nothing, with a warning; nothing is rewritten.
+
+### Never widening
+A saved search runs as a `LibrarySearch` with `strictTags` set and a `missing` part holding what it names that can't be
+found (`SearchPlan.prepare` decides; the SQL becomes `WHERE 0` when it must match nothing):
+| Missing | All (AND) | Any (OR) |
+|---|---|---|
+| an included tag | matches nothing | that tag contributes nothing; the others still find files |
+| every included tag | matches nothing | matches nothing (never "all files") |
+| an excluded tag | ignored | ignored |
+| the folder (any state but found) | matches nothing | matches nothing |
+
+- Tags deleted while a saved search is open count as missing at once (`strictTags`), before anything is re-read.
+- The S6 window search is unchanged: it drops deleted tags and says so (`RemovedSearchTags`).
+- Saving keeps what is missing exactly as stored, so an unrelated edit never widens the search. Only explicit actions
+  change it: **Remove Missing Tags**, **Update Location**, **Use This Folder**, **Choose Folder…**, or Clear, each then
+  saved.
+
+Location states, from the anchors still in the library (status not missing or ignored):
+| State | When | Results | Repair |
+|---|---|---|---|
+| found | at least one anchor still in the folder (or a whole root, or no anchors saved) | as saved | |
+| moved | no anchor in it; every anchor still there sits at the same relative path inside one other folder | nothing | Update Location |
+| replaced | no anchor in it, but other files are | nothing | Use This Folder, Choose Folder… |
+| not found | nothing in it | nothing | Choose Folder… |
+| root missing | the root is gone or is another folder | nothing | Choose Folder… |
+
+States follow the index, like the rest of the app: a rename on disk shows after the next scan.
+
+### Interface
+- **Collections:** sidebar section with counts, +, an empty-state button and a context menu (Rename…, Move Up/Down, New
+  Collection…, Delete…); dropping files on a collection adds them, dragging a collection reorders. New Collection… (⇧⌘N),
+  New Collection with Selection… (⌃⌘N), Add to Collection submenu in the results' context menu, Remove from Collection
+  (⌫ in a collection, or the menus). The inspector lists a file's collections (or, for several files, how many of them
+  each holds) with remove buttons and an Add to Collection menu. Deleting asks first ("N files will leave this
+  collection. The files themselves are not affected. You can undo this."), as ⌫ on a selected sidebar row does.
+- **Saved searches:** File ▸ Save Search… (⌘S) from the window's search, or the search bar's Save… button. Opening one
+  shows its criteria in the S6 search bar with a header (name, description). Edits apply to the results at once but stay
+  in that window: an **Edited** badge, **Revert** and **Save**, the note "Changes apply to this window only and are lost
+  when it closes", the window subtitle "Library — Edited" (the title already names the search; changed on review from
+  the proposal's "Name — Edited"), and a dot on the sidebar row. File ▸ Save (⌘S), Save as New Search… (⇧⌘S; the
+  original keeps what it had stored) and Revert to Saved. The sort is part of the search: changing it is an edit, and
+  Save stores it (approved on review).
+- **Unsaved edits:** closing the window, quitting, or switching the window to another library asks "Save changes to the
+  saved search “Name”?" (Save / Don't Save / Cancel), or for several, Save All / Discard / Cancel. The close prompt uses a
+  forwarding window delegate (`WindowCloseGuard`) in front of SwiftUI's; quitting uses the app delegate.
+- **Warnings:** a yellow bar per problem with its repair button; missing tags show as dashed chips; a warning triangle on
+  the sidebar row (checked again when collections, tags, the index or the roots change).
+- Rename…, Duplicate ("Name copy"), Move Up/Down and Delete… (asks first) in the row's context menu. Every change to a
+  collection or saved search is undoable from the window's Edit menu.
+
+### Performance
+`CollectionBenchmarkTests` (opt-in, `CRATES_COLLECTIONS_BENCH=1`, release build), **generated data**: 250 000 files,
+500 collections with 889 294 memberships (three of 100 000, 50 000 and 20 000 files), 5 broad tags (125 000 down to
+42 000 files) and 50 saved searches of two tags in a folder. Median of 7 runs, from the public API call to its return:
+| Operation | Median |
+|---|---|
+| open a collection of 100 000 files, Collection Order / newest first | 37.0 / 22.1 ms |
+| open a collection of about 2 000 files | 0.5 ms |
+| sidebar: every collection / file counts of every collection | 0.4 / 16.1 ms |
+| inspector: collections of 1 file / of 200 selected files | 0.3 / 17.7 ms |
+| add / remove 10 000 files | 22.2 / 14.3 ms |
+| delete a collection of 100 000 files / undo that | 66.5 / 134.7 ms |
+| check 50 saved searches (sidebar warnings) / read one | 3.1 / 0.1 ms |
+| open a saved search (2 broad tags AND, in a folder; 63 files) | 20.8 ms |
+| open a saved search with a missing tag | 0.0 ms |
+| save a saved search | 0.5 ms |
+
+- The sidebar's counts first joined each membership to its file (470 ms); they now count memberships alone and subtract
+  ignored files by key probes.
+- The anchor lookup needed `+root_id` / `+status`: without them SQLite scanned the whole root through
+  `(root_id, rel_path)` (8.4 ms per saved search, 416 ms for 50).
+- The inspector's count for 200 files (17.7 ms) is just over a 16 ms frame; it runs off the main thread, after the
+  selection settles.
+
+### Deviations and limitations
+- Flat, not nested (the roadmap said "ordered, nested"): approved.
+- Manual reordering of files inside a collection is deferred; Collection Order is the order files were added.
+- Saved-search edits are per window and per session; they are not kept across launches (approved).
+- Folder repair is never automatic; states follow the index (a rename shows after the next scan).
+- **Close-prompt compatibility risk (accepted on review):** SwiftUI offers no `windowShouldClose` hook, so
+  `WindowCloseGuard` puts itself in front of the delegate SwiftUI gives the window and forwards every other delegate
+  message to it (`forwardingTarget(for:)`, `responds(to:)`), installing itself again whenever the window is reported.
+  It relies on SwiftUI tolerating a different object as the window's delegate. A future SwiftUI release that checks
+  its delegate's identity, or stops forwarding, could break window behaviour or skip the prompt. Re-check the close
+  prompt (and ordinary window behaviour: toolbar, full screen, restoration) on each new macOS release; the quit and
+  library-switch prompts don't depend on it.
+
+### Tests
+256 tests in 33 suites. New: `CollectionTests` (13: create, rename, order, unique names per kind, adding and removing,
+saved searches refuse files, delete with exact undo, the mark never reused or lowered, one window's Undo can't overwrite
+another collection, results sorting and paging, inspector membership with its query plan, root removal, legacy rows
+ignored) and `SavedSearchTests` (25: round trip, description and sort, every missing-tag case for All and Any, missing
+excluded tags, deletion while open, undo of the deletion, rename versus reused id, saving keeps missing parts, the five
+location states and repair, relative presets including midnight, daylight saving and the turn of the year, newer and
+unreadable JSON, names per kind, save/duplicate/delete undo, tag and root id marks).
+
+### Interactive verification
+On scratch copies of a demo library (`-CratesDataDirectory` in the scratchpad), Debug build: collections created with
+⇧⌘N and ⌃⌘N, the Add to Collection submenu, inspector chips, ⌫ removal and Undo, deletion with its alert and Undo; a
+window search saved with ⌘S; edits showing Edited, the subtitle and the sidebar dot; Revert; Save (stored JSON checked);
+a deleted included tag giving the warning, a dashed chip, the sidebar triangle and no files, then Undo restoring all;
+the close prompt (Cancel) and the quit prompt (Don't Save, stored search unchanged); a folder renamed in the scratch
+index detected as moved, Update Location, Save (path and anchors checked); Duplicate and Undo. Real data untouched
+(compared with the baseline; 1 572 thumbnail markers present).
+
 ## Product direction: tag-first discovery (approved 2026-12-14)
 *Status: approved 2026-12-14, with the amendments recorded in [Decisions](#decisions-approved-2026-12-14) (D3, D5, D7) and the
 [backup and undo policy](#backup-and-undo-policy). Tag management (S5) is implemented; see
@@ -1548,7 +1709,7 @@ Approved; replaces the original S4–S11 in §3.2.
 | **S4** (implemented, in review) | Visual results | The reusable [results component](#results-component-s4-requirement): `ResultSource` (folder, All Files, Untagged, Missing & Offline; fixed id lists) → `ResultSet` of file ids → paged row loading; `NSCollectionView` grid; `NSTableView` list; `ThumbnailService` (Quick Look thumbnails, memory + disk cache); Quick Look on Space; inspector preview; drag out; sidebar restructured into Library and Locations, both opening the grid. Afterwards the legacy app is frozen (D3) | All Files at 250 k scrolls smoothly; offline files show cached thumbnails; the grid and list contain no folder- or tag-specific code |
 | **S5** ✅ | Tags: management, hierarchy, assignment | `TagStore` + `TagGraph` (rules above, closure maintenance, cycle refusal, single parent); the D4 tag-name tests; sidebar tag tree with counts; selecting a tag shows its files (descendants included); Untagged; inspector token field (single and multiple selection); ⌘T bulk tagging; drag to tag and to move; Tag Manager (rename, merge, move, delete, colours, aliases); exact undo for every change | 10 000 files tagged in one action; a parent tag finds descendants' files; deleting then undoing any tag leaves every tag table unchanged; the legacy app still opens the library and shows the same tags |
 | **S6** (implemented, in review; see [S6 notes](#s6-notes-2026-12-18) for what differs) | Tag search and filters | Full `Query` AST, compiler, text syntax parser; search tokens; All/Any/Exclude; kind, extension, location, status, size, date and name filters; live results (GRDB `ValueObservation`); query benchmarks in the test suite | The D11 targets hold at 250 k files |
-| **S7** | Collections and saved searches | Manual collections (ordered, nested); smart collections = saved `Query`; sidebar Collections section | A search saved as a smart collection round-trips exactly |
+| **S7** (implemented, in review; see [S7 notes](#s7-notes-2026-12-18)) | Collections and saved searches | Manual collections (ordered; flat, approved); saved searches stored by identity, never widening; sidebar Collections and Saved Searches sections | A search saved as a smart collection round-trips exactly |
 | **S8** | Metadata and advanced filtering | Background metadata jobs (dimensions, duration, pages); rating and note; custom fields; rule-builder UI over the same AST; richer previews (PDFKit, AVKit, text) | Every filter in the rule builder is indexable and < 100 ms |
 | **S9** | Duplicates and content identity | Background `quick_hash` / `full_hash`; duplicate finder (review only); hash-based relinking (cascade step 2), so tags follow files across drives | A file copied to another drive and deleted from the first keeps its tags after a rescan |
 | **S10** | File operations | `FileOps`: rename, move, trash, all confirmed, journaled in `file_op_log`, undoable; root removal with a tag-loss warning; manual relink UI (Locate file / Locate root) | Every operation undoes cleanly; no operation without confirmation |

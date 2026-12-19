@@ -14,7 +14,7 @@ struct LibraryResultsView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScanBanner(library: library)
-            if place == .search {
+            if place.isSearch {
                 SearchBar(browser: browser)
             }
             ResultsView(model: browser.results) { empty }
@@ -52,11 +52,25 @@ struct LibraryResultsView: View {
         case .unavailable:
             ContentUnavailableView("Every File Is Available", systemImage: "checkmark.circle",
                                    description: Text("Files that are missing, or on a drive that isn’t connected, appear here."))
+        case .collection(let id):
+            ContentUnavailableView {
+                Label("“\(library.collections[id]?.name ?? "")” Is Empty", systemImage: "rectangle.stack")
+            } description: {
+                Text("Drag files onto the collection in the sidebar, or select files and choose Add to Collection.")
+            }
         case .tag(let id):
             ContentUnavailableView {
                 Label("No Files Tagged “\(library.tags.graph[id]?.name ?? "")”", systemImage: "tag")
             } description: {
                 Text("Drag files onto the tag in the sidebar, or select files and choose Tags (⌘T).")
+            }
+        case .savedSearch:
+            ContentUnavailableView {
+                Label("No Matching Files", systemImage: "magnifyingglass")
+            } description: {
+                Text(browser.activeSearch.missing.isEmpty
+                     ? "No file matches this saved search now. It runs again whenever you open it."
+                     : "Something this search names can’t be found, so it matches no files. See above to fix it.")
             }
         case .search where browser.search.isEmpty && browser.filterText.isEmpty:
             ContentUnavailableView("No Files Yet", systemImage: "magnifyingglass",

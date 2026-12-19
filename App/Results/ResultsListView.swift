@@ -265,6 +265,7 @@ final class ResultsTableView: NSTableView {
         switch event.keyCode {
         case 36, 76: coordinator?.openSelection()
         case 49: coordinator?.quickLook?.toggle()
+        case 51, 117: if let model = coordinator?.model { ResultsInteraction.deleteSelection(model: model) } // Delete, Forward Delete
         default: super.keyDown(with: event)
         }
     }

@@ -41,6 +41,19 @@ struct CratesCommands: Commands {
                 .disabled(browser?.showsResults != true || browser?.results.selection.isEmpty != false)
         }
 
+        // Saved searches: Save (⌘S) saves the saved search shown, or names the window's search;
+        // Save as New keeps the original as it was stored.
+        CommandGroup(after: .saveItem) {
+            Button(browser?.activeSession == nil ? "Save Search…" : "Save") { browser?.saveSearch() }
+                .keyboardShortcut("s")
+                .disabled(browser?.canSaveSearch != true)
+            Button("Save as New Search…") { browser?.saveAsNewSearch() }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(browser?.place?.isSearch != true)
+            Button("Revert to Saved") { browser?.revertSavedSearch() }
+                .disabled(browser?.activeSession?.isEdited != true)
+        }
+
         CommandGroup(after: .textEditing) {
             // Available in every place: from the overview, typing filters All Files.
             Button("Filter by Name") { browser?.wantsSearchFocus = true }
@@ -67,7 +80,7 @@ struct CratesCommands: Commands {
                 .keyboardShortcut("-")
                 .disabled(browser?.showsResults != true || browser?.results.viewMode != .grid)
             Menu("Sort By") {
-                ForEach(ResultSort.Field.allCases, id: \.self) { field in
+                ForEach(browser?.sortFields ?? [], id: \.self) { field in
                     Toggle(field.title, isOn: Binding(
                         get: { browser?.sort.field == field },
                         set: { if $0 { browser?.setSort(ResultSort(field, ascending: field == .name || field == .kind)) } }
@@ -140,6 +153,20 @@ struct CratesCommands: Commands {
             Button("Manage Tags…") { browser?.tagSheet = .manage }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(browser?.library.phase != .ready)
+            Divider()
+            Button("New Collection…") { browser?.collectionSheet = .create(files: []) }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(browser?.library.phase != .ready)
+            Button("New Collection with Selection…") { browser?.newCollectionWithSelection() }
+                .keyboardShortcut("n", modifiers: [.command, .control])
+                .disabled(browser?.showsResults != true || browser?.results.selection.isEmpty != false)
+            if let browser, let collection = browser.place?.collectionID {
+                Button("Remove from Collection") {
+                    let ids = browser.results.selectedIDsInOrder
+                    Task { await browser.removeFiles(ids, from: collection) }
+                }
+                .disabled(browser.results.selection.isEmpty)
+            }
             Divider()
             Button("Rename Library…") { window?.renameLibrary?() }
                 .disabled(window?.renameLibrary == nil)

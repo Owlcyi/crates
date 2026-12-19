@@ -29,9 +29,12 @@ an inspector with a preview, and menus; tags (S5): a tag tree in the sidebar wit
 moving and deleting tags (with exact undo), aliases, tagging one or many files from the inspector, ⌘T or by dropping them on
 a tag, and a tag's page showing its files and its subtags' files; search (S6): find files by several tags at once (All or
 Any, each tag finding its subtags' files too, and tags to exclude), combined with kind, location and date filters, in the
-same grid and list (Library ▸ Search Library, ⌥⌘F). S6 is implemented and in review.
+same grid and list (Library ▸ Search Library, ⌥⌘F); collections and saved searches (S7): collections of files you choose,
+in the order you add them (sidebar, Add to Collection, the inspector), and searches saved by name that run again whenever
+you open them, with unsaved edits kept to the window and never widening when a tag or folder they name is gone. S7 is
+implemented and in review.
 **Next:** the [tag-first plan](docs/ARCHITECTURE.md#product-direction-tag-first-discovery-approved-2026-12-14), approved
-2026-12-14: collections and saved searches (S7), and the rest below.
+2026-12-14: metadata and advanced filtering (S8), and the rest below.
 
 | Milestone | Status |
 |---|---|
@@ -41,8 +44,8 @@ same grid and list (Library ▸ Search Library, ⌥⌘F). S6 is implemented and 
 | S3 App interface and navigation | ✅ Done: [notes](docs/ARCHITECTURE.md#s3-notes-2026-12-14) |
 | S4 Visual results: a reusable grid/list/thumbnail results view (folders first, then tags, filters, collections), Quick Look | ✅ Done: [notes](docs/ARCHITECTURE.md#s4-notes-2026-12-14) |
 | S5 Tags: management, hierarchy, assignment | ✅ Done: [notes](docs/ARCHITECTURE.md#s5-notes-2026-12-17) |
-| S6 Tag search and filters (AND / OR / NOT, type, location, dates) | Implemented, in review: [notes](docs/ARCHITECTURE.md#s6-notes-2026-12-18) |
-| S7 Collections and saved searches | Planned |
+| S6 Tag search and filters (AND / OR / NOT, type, location, dates) | ✅ Done: [notes](docs/ARCHITECTURE.md#s6-notes-2026-12-18) |
+| S7 Collections and saved searches | Implemented, in review: [notes](docs/ARCHITECTURE.md#s7-notes-2026-12-18) |
 | S8 Metadata and advanced filtering | Planned |
 | S9 Duplicates and content identity | Planned |
 | S10 File operations (rename, move, trash; confirmed and undoable) | Planned |
@@ -64,6 +67,15 @@ it, and wins over an included one; kind, location (a folder and everything in it
 filters must also hold; a search with nothing set shows every file; tags deleted since are dropped from the search,
 with a notice that names them and offers Restore once Undo brings them back.
 Searching only reads the database. Details: [S6 notes](docs/ARCHITECTURE.md#s6-notes-2026-12-18).
+
+Collection and saved-search rules (S7): both live in the existing `collections` table (no migration) and are flat; names
+are unique per kind, ignoring case and width. A collection holds files in the order added; removing files or deleting the
+collection never touches the files, asks first when deleting, and undoes exactly. A saved search stores its tags and
+folder by identity: a tag that is gone makes an All search match nothing and contributes nothing to an Any search (an Any
+search with none left matches nothing), a missing excluded tag is ignored, and a folder that moved, was replaced or is
+gone matches nothing until you repair it and save. Date presets stay relative. Edits apply at once in their window and
+are kept only when saved; closing, quitting or switching library asks first. New tag, folder and collection ids are
+never reused. Details: [S7 notes](docs/ARCHITECTURE.md#s7-notes-2026-12-18).
 
 ## Repository layout
 
@@ -126,6 +138,8 @@ CRATES_DEV_TAGS=<number of tags> …
 CRATES_TAG_BENCH=1 swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter TagBenchmarkTests
 # Times tag searches (AND / OR / NOT with kind, location and date filters) on a generated 250 000-file library
 CRATES_SEARCH_BENCH=1 swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter SearchBenchmarkTests
+# Times collections and saved searches on a generated 250 000-file library with 500 collections
+CRATES_COLLECTIONS_BENCH=1 swift test -c release -Xswiftc -enable-testing --package-path Packages/CratesCore --filter CollectionBenchmarkTests
 ```
 The app's scrolling benchmark runs a scripted scroll through the grid and the list and writes its measurements as JSON:
 `Crates.app/Contents/MacOS/Crates -CratesDataDirectory <data folder> -CratesBenchmark <output.json>` (it takes the window's

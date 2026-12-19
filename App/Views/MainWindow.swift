@@ -42,7 +42,9 @@ struct MainWindow: View {
         case .ready:
             if let libraryID {
                 if let browser, browser.library.id == libraryID {
-                    BrowserView(browser: browser, store: store, actions: actions) { self.libraryID = $0 }
+                    BrowserView(browser: browser, store: store, actions: actions) { id in
+                        UnsavedSearches.confirmLeaving(browser) { self.libraryID = id }
+                    }
                 } else if let openFailure {
                     LibraryFailureView(name: store.summary(for: libraryID)?.name, message: openFailure) {
                         self.libraryID = nil
@@ -61,7 +63,7 @@ struct MainWindow: View {
         WindowActions(
             newLibrary: { startDialog(.create) },
             renameLibrary: browser.map { browser in { startDialog(.rename(browser.library.id)) } },
-            showAllLibraries: libraryID == nil ? nil : { libraryID = nil }
+            showAllLibraries: libraryID == nil ? nil : { UnsavedSearches.confirmLeaving(browser) { libraryID = nil } }
         )
     }
 
@@ -121,7 +123,7 @@ struct MainWindow: View {
             switch dialog {
             case .create:
                 let library = try await store.createLibrary(named: nameField)
-                libraryID = library.id
+                UnsavedSearches.confirmLeaving(browser) { libraryID = library.id }
             case .rename(let id):
                 try await store.renameLibrary(id, to: nameField)
             }

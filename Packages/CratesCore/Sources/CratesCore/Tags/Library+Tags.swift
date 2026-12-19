@@ -136,10 +136,12 @@ extension Library {
             if let parent { try Self.requireTag(parent, db) }
             if let disambiguatedBy { try Self.requireTag(disambiguatedBy, db) }
             try Self.checkName(name, for: nil, namespace: disambiguatedBy, db)
+            // An explicit id from the high-water mark: never one a deleted tag had (saved searches
+            // may still name it), even after Undo removed the tag again.
+            let id = try IDHighWater.next(.tags, db)
             try db.execute(sql: """
-                INSERT INTO tags (name, color, disambig_parent_id, created_at) VALUES (?, ?, ?, ?)
-                """, arguments: [name, color, disambiguatedBy, Date.now.unixMilliseconds])
-            let id = db.lastInsertedRowID
+                INSERT INTO tags (id, name, color, disambig_parent_id, created_at) VALUES (?, ?, ?, ?, ?)
+                """, arguments: [id, name, color, disambiguatedBy, Date.now.unixMilliseconds])
             try db.execute(sql: "INSERT INTO tag_closure (ancestor_id, descendant_id, depth) VALUES (?, ?, 0)", arguments: [id, id])
             if let parent {
                 try db.execute(sql: "INSERT INTO tag_edges (parent_id, child_id) VALUES (?, ?)", arguments: [parent, id])

@@ -3,9 +3,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// The search's constraints above its results: tags (All or Any, each included or excluded), kind,
-/// location and date, and Clear. Every control edits `BrowserModel.search`; the results follow
-/// after a short pause and keep the selected files that still match. What the search means is
-/// decided in CratesCore (`LibrarySearch`); this view only shows and edits it.
+/// location and date, and Clear. Every control edits `BrowserModel.activeSearch` (the window's
+/// search, or the saved search shown, as edited in this window); the results follow after a short
+/// pause and keep the selected files that still match. What the search means is decided in
+/// CratesCore (`LibrarySearch`); this view only shows and edits it.
+///
+/// A saved search adds a header (its name, description, Edited, Revert and Save) and warnings for
+/// what it names that can't be found, each with its repair.
 struct SearchBar: View {
     @Bindable var browser: BrowserModel
 
@@ -16,11 +20,15 @@ struct SearchBar: View {
     @FocusState private var isFieldFocused: Bool
 
     private var graph: TagGraph { browser.library.tags.graph }
-    private var search: LibrarySearch { browser.search }
+    private var search: LibrarySearch { browser.activeSearch }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let removed = browser.removedSearchTags {
+            if let session = browser.activeSession {
+                SavedSearchHeader(browser: browser, session: session)
+                SavedSearchWarnings(browser: browser, session: session, chooseFolder: chooseFolder)
+            }
+            if browser.place == .search, let removed = browser.removedSearchTags {
                 RemovedTagsNotice(removed: removed, search: search,
                                   canRestore: !removed.restorable(exists: { graph[$0] != nil }).isEmpty,
                                   restore: browser.restoreRemovedSearchTags,
@@ -30,7 +38,7 @@ struct SearchBar: View {
                 Text("Tags")
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Picker("Match", selection: $browser.search.tagMatch) {
+                Picker("Match", selection: $browser.activeSearch.tagMatch) {
                     Text("All").tag(LibrarySearch.TagMatch.all)
                     Text("Any").tag(LibrarySearch.TagMatch.any)
                 }
@@ -44,7 +52,13 @@ struct SearchBar: View {
                 .accessibilityLabel("Match")
                 FlowLayout {
                     ForEach(search.includedTags, id: \.self) { chip($0, excluded: false) }
+                    ForEach(search.missing.includedTags, id: \.self) { reference in
+                        missingChip(reference.name, excluded: false) { browser.activeSearch.missing.includedTags.removeAll { $0 == reference } }
+                    }
                     ForEach(search.excludedTags, id: \.self) { chip($0, excluded: true) }
+                    ForEach(search.missing.excludedTags, id: \.self) { reference in
+                        missingChip(reference.name, excluded: true) { browser.activeSearch.missing.excludedTags.removeAll { $0 == reference } }
+                    }
                     field
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -61,6 +75,11 @@ struct SearchBar: View {
                 Button("Clear") { browser.clearSearch() }
                     .disabled(search.isEmpty)
                     .help("Remove every tag and filter from the search")
+                if browser.place == .search {
+                    Button("Save…") { browser.saveSearch() }
+                        .disabled(!browser.canSaveSearch)
+                        .help("Save this search to the sidebar, to run it again any time (⌘S)")
+                }
             }
             .controlSize(.small)
         }
@@ -83,19 +102,50 @@ struct SearchBar: View {
 
     // MARK: - Tags
 
+    /// A tag that no longer exists, as the saved search still names it: it keeps the search from
+    /// widening (see `SavedSearchWarnings`) until removed.
+    private func missingChip(_ name: String, excluded: Bool, remove: @escaping () -> Void) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+                .accessibilityHidden(true)
+            Text(name.isEmpty ? String(localized: "Deleted Tag") : name)
+                .strikethrough(excluded, color: .secondary)
+                .foregroundStyle(.secondary)
+            Button(action: remove) {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Remove \(name)"))
+        }
+        .font(.callout)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .overlay(Capsule().strokeBorder(.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+        .fixedSize()
+        .help(excluded
+              ? String(localized: "The tag “\(name)” no longer exists. A missing excluded tag is ignored.")
+              : String(localized: "The tag “\(name)” no longer exists."))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(String(localized: "Missing tag \(name)"))
+    }
+
     @ViewBuilder private func chip(_ id: Int64, excluded: Bool) -> some View {
-        if let tag = graph[id] {
+        if graph[id] == nil, browser.activeSession != nil {
+            // Deleted while this saved search is open: still named, so it can't widen the search.
+            missingChip(browser.lastKnownName(ofTag: id) ?? "", excluded: excluded) { browser.activeSearch.remove(id) }
+        } else if let tag = graph[id] {
             Menu {
                 if excluded {
-                    Button("Include Files Tagged “\(tag.name)”") { browser.search.include(id) }
+                    Button("Include Files Tagged “\(tag.name)”") { browser.activeSearch.include(id) }
                 } else {
-                    Button("Exclude Files Tagged “\(tag.name)”") { browser.search.exclude(id) }
+                    Button("Exclude Files Tagged “\(tag.name)”") { browser.activeSearch.exclude(id) }
                 }
-                Button("Remove from Search") { browser.search.remove(id) }
+                Button("Remove from Search") { browser.activeSearch.remove(id) }
             } label: {
                 TagChip(tag: tag) {
                     Button {
-                        browser.search.remove(id)
+                        browser.activeSearch.remove(id)
                     } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
@@ -150,7 +200,7 @@ struct SearchBar: View {
             // Delete in an empty field removes the last tag, as in a token field.
             .onKeyPress(.delete) {
                 guard text.isEmpty, let last = search.excludedTags.last ?? search.includedTags.last else { return .ignored }
-                browser.search.remove(last)
+                browser.activeSearch.remove(last)
                 return .handled
             }
             .accessibilityHint("Type to find a tag, then press Return to add it. Start with a minus sign to exclude it.")
@@ -211,7 +261,7 @@ struct SearchBar: View {
         guard list.indices.contains(index) else { return }
         let excluding = query.excluding
         text = ""
-        if excluding { browser.search.exclude(list[index]) } else { browser.search.include(list[index]) }
+        if excluding { browser.activeSearch.exclude(list[index]) } else { browser.activeSearch.include(list[index]) }
     }
 
     // MARK: - Kind
@@ -220,13 +270,13 @@ struct SearchBar: View {
         Menu {
             ForEach(FileKind.allCases, id: \.self) { kind in
                 Toggle(kind.displayName, isOn: Binding(
-                    get: { browser.search.kinds.contains(kind) },
+                    get: { browser.activeSearch.kinds.contains(kind) },
                     set: { on in
-                        if on { browser.search.kinds.insert(kind) } else { browser.search.kinds.remove(kind) }
+                        if on { browser.activeSearch.kinds.insert(kind) } else { browser.activeSearch.kinds.remove(kind) }
                     }))
             }
             Divider()
-            Button("Any Kind") { browser.search.kinds = [] }
+            Button("Any Kind") { browser.activeSearch.kinds = [] }
                 .disabled(search.kinds.isEmpty)
         } label: {
             Text(kindTitle)
@@ -248,7 +298,7 @@ struct SearchBar: View {
 
     private var locationMenu: some View {
         Menu {
-            Picker("Location", selection: $browser.search.location) {
+            Picker("Location", selection: Binding(get: { search.location }, set: { browser.activeSearch.setLocation($0) })) {
                 Text("Anywhere").tag(FolderLocation?.none)
                 ForEach(browser.library.roots) { root in
                     Text(root.name).tag(Optional(FolderLocation(rootID: root.id)))
@@ -260,11 +310,37 @@ struct SearchBar: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            Divider()
+            Button("Choose Folder…", action: chooseFolder)
         } label: {
-            Text(search.location.map { String(localized: "In: \(folderTitle($0))") } ?? String(localized: "In: Anywhere"))
+            if let missing = search.missing.location {
+                Label(String(localized: "In: \(missing.reference.displayName) (missing)"), systemImage: "exclamationmark.triangle.fill")
+            } else {
+                Text(search.location.map { String(localized: "In: \(folderTitle($0))") } ?? String(localized: "In: Anywhere"))
+            }
         }
         .fixedSize()
         .help("Only files in this folder or a folder inside it")
+    }
+
+    /// Picks a folder in Finder for the search's location; it must be in this library.
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "Choose")
+        panel.message = String(localized: "Choose a folder in this library to search in.")
+        if let first = browser.library.roots.first { panel.directoryURL = URL(fileURLWithPath: first.path) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let folder = browser.folderLocation(at: url) else {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "That folder isn’t in this library.")
+            alert.informativeText = String(localized: "Choose a folder inside one of the library’s folders, or add it to the library first.")
+            alert.runModal()
+            return
+        }
+        browser.activeSearch.setLocation(folder)
     }
 
     private func folderTitle(_ location: FolderLocation) -> String {
@@ -281,12 +357,12 @@ struct SearchBar: View {
             }
             .pickerStyle(.inline)
             Divider()
-            Button("Any Date") { browser.search.dateRange = nil }
+            Button("Any Date") { browser.activeSearch.dateRange = nil }
                 .disabled(search.dateRange == nil)
-            ForEach(DatePreset.allCases, id: \.self) { preset in
+            ForEach(LibrarySearch.DatePreset.allCases, id: \.self) { preset in
                 Toggle(preset.title, isOn: Binding(
-                    get: { search.dateRange.map { preset.matches($0) } ?? false },
-                    set: { _ in browser.search.dateRange = preset.range(field: dateField.wrappedValue) }))
+                    get: { search.dateRange?.preset == preset },
+                    set: { _ in browser.activeSearch.dateRange = LibrarySearch.DateRange(field: dateField.wrappedValue, preset: preset) }))
             }
             Button("Custom Range…") { isChoosingDates = true }
         } label: {
@@ -295,7 +371,7 @@ struct SearchBar: View {
         .fixedSize()
         .help("Only files whose date falls in this range")
         .popover(isPresented: $isChoosingDates, arrowEdge: .bottom) {
-            DateRangeEditor(range: search.dateRange, field: dateField.wrappedValue) { browser.search.dateRange = $0 }
+            DateRangeEditor(range: search.dateRange, field: dateField.wrappedValue) { browser.activeSearch.dateRange = $0 }
         }
     }
 
@@ -304,7 +380,7 @@ struct SearchBar: View {
         Binding(get: { search.dateRange?.field ?? lastDateField },
                 set: { field in
                     lastDateField = field
-                    browser.search.dateRange?.field = field
+                    browser.activeSearch.dateRange?.field = field
                 })
     }
 
@@ -312,7 +388,7 @@ struct SearchBar: View {
 
     private var dateTitle: String {
         guard let range = search.dateRange else { return String(localized: "Date: Any") }
-        if let preset = DatePreset.allCases.first(where: { $0.matches(range) }) {
+        if let preset = range.preset {
             return "\(range.field.title): \(preset.title)"
         }
         return "\(range.field.title): \(DateRangeEditor.describe(range))"
@@ -388,10 +464,9 @@ extension LibrarySearch.DateField {
     }
 }
 
-/// The ranges offered in the Date menu, from the start of a day until now (open-ended).
-enum DatePreset: CaseIterable {
-    case today, last7Days, last30Days, last12Months, thisYear
-
+/// The ranges offered in the Date menu, from the start of a day until now (open-ended), worked out
+/// again each time the search runs (`LibrarySearch.DatePreset`).
+extension LibrarySearch.DatePreset {
     var title: String {
         switch self {
         case .today: String(localized: "Today")
@@ -400,25 +475,6 @@ enum DatePreset: CaseIterable {
         case .last12Months: String(localized: "Last 12 Months")
         case .thisYear: String(localized: "This Year")
         }
-    }
-
-    func start(now: Date = .now, calendar: Calendar = .current) -> Date {
-        let today = calendar.startOfDay(for: now)
-        return switch self {
-        case .today: today
-        case .last7Days: calendar.date(byAdding: .day, value: -6, to: today)!
-        case .last30Days: calendar.date(byAdding: .day, value: -29, to: today)!
-        case .last12Months: calendar.date(byAdding: .month, value: -12, to: today)!
-        case .thisYear: calendar.dateInterval(of: .year, for: now)!.start
-        }
-    }
-
-    func range(field: LibrarySearch.DateField) -> LibrarySearch.DateRange {
-        LibrarySearch.DateRange(field: field, start: start())
-    }
-
-    func matches(_ range: LibrarySearch.DateRange) -> Bool {
-        range.end == nil && range.start == start()
     }
 }
 
@@ -434,9 +490,10 @@ struct DateRangeEditor: View {
         self.field = field
         self.apply = apply
         let calendar = Calendar.current
-        let start = range?.start ?? calendar.date(byAdding: .month, value: -1, to: calendar.startOfDay(for: .now))!
+        let bounds = range?.bounds()
+        let start = bounds?.start ?? calendar.date(byAdding: .month, value: -1, to: calendar.startOfDay(for: .now))!
         // The stored end is the start of the day after the last one included.
-        let end = range?.end.flatMap { calendar.date(byAdding: .day, value: -1, to: $0) } ?? .now
+        let end = bounds?.end.flatMap { calendar.date(byAdding: .day, value: -1, to: $0) } ?? .now
         _from = State(initialValue: start)
         _through = State(initialValue: end)
     }

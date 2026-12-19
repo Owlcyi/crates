@@ -457,7 +457,7 @@ struct TagStoreTests {
         }
     }
 
-    @Test func undoOfDeletionRestoresTheIdEvenWhenSQLiteWouldReuseIt() async throws {
+    @Test func undoOfDeletionRestoresTheIdAndNoNewTagTakesIt() async throws {
         try await TagFixture.run { fixture in
             let library = fixture.library
             _ = try await fixture.create("First")
@@ -465,12 +465,13 @@ struct TagStoreTests {
             try await fixture.assign([last], to: [1])
             let before = try await fixture.tagTables()
             let deletion = try await library.deleteTag(last)
-            // SQLite gives the next new tag the deleted tag's id (no AUTOINCREMENT)…
-            let reused = try await fixture.create("Newcomer")
-            #expect(reused == last)
-            // …so Undo of the deletion must come after Undo of the creation, as the undo stack orders them.
-            let creation = TagChange(undo: TagRestorePoint(tagIDs: [reused], structureIDs: [reused]),
-                                     redo: TagRestorePoint(), tagID: reused, changedAssignments: 0)
+            // SQLite alone would give the next new tag the deleted tag's id (no AUTOINCREMENT); the
+            // high-water mark (S7) gives it a fresh one, so saved searches never reach the wrong tag.
+            let newcomer = try await fixture.create("Newcomer")
+            #expect(newcomer == last + 1)
+            // Undo in stack order: the creation, then the deletion.
+            let creation = TagChange(undo: TagRestorePoint(tagIDs: [newcomer], structureIDs: [newcomer]),
+                                     redo: TagRestorePoint(), tagID: newcomer, changedAssignments: 0)
             try await library.restore(creation.undo)
             try await library.restore(deletion.undo)
             #expect(try await fixture.tagTables() == before)

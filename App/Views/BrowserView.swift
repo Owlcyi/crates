@@ -67,6 +67,16 @@ struct BrowserView: View {
             }
         }
         .tagDeletionAlert(browser: browser, pending: $browser.pendingTagDeletion)
+        .sheet(item: $browser.collectionSheet) { sheet in CollectionNameSheet(browser: browser, sheet: sheet) }
+        .sheet(item: $browser.savedSearchSheet) { _ in SaveSearchSheet(browser: browser) }
+        .collectionDeletionAlert(browser: browser, pending: $browser.pendingCollectionDeletion)
+        // Collections changed: a collection's results reload, keeping the selection.
+        .onChange(of: library.collections.revision) { browser.collectionsChanged() }
+        .alert("Something Went Wrong", isPresented: hasCollectionError) {
+            Button("OK") {}
+        } message: {
+            Text(library.collections.actionError ?? "")
+        }
         .alert("Something Went Wrong", isPresented: hasTagError) {
             Button("OK") {}
         } message: {
@@ -163,11 +173,19 @@ struct BrowserView: View {
             guard let statistics = library.statistics else { return "" }
             return inflected("^[\(statistics.fileCount) file](inflect: true)")
         }
+        // A saved search with unsaved edits: "Library — Edited" (the title already names the search).
+        if let session = browser.activeSession, session.isEdited {
+            return String(localized: "\(library.name) — Edited")
+        }
         return library.name
     }
 
     private var hasTagError: Binding<Bool> {
         Binding(get: { library.tags.actionError != nil }, set: { if !$0 { library.tags.actionError = nil } })
+    }
+
+    private var hasCollectionError: Binding<Bool> {
+        Binding(get: { library.collections.actionError != nil }, set: { if !$0 { library.collections.actionError = nil } })
     }
 
     private var hasActionError: Binding<Bool> {
@@ -199,7 +217,7 @@ struct SortMenu: View {
     var body: some View {
         Menu {
             Picker("Sort By", selection: field) {
-                ForEach(ResultSort.Field.allCases, id: \.self) { field in
+                ForEach(browser.sortFields, id: \.self) { field in
                     Text(field.title).tag(field)
                 }
             }
@@ -234,6 +252,7 @@ extension ResultSort.Field {
         case .size: String(localized: "Size")
         case .dateModified: String(localized: "Date Modified")
         case .dateAdded: String(localized: "Date Added")
+        case .collectionOrder: String(localized: "Collection Order")
         }
     }
 
@@ -242,6 +261,7 @@ extension ResultSort.Field {
         case .name, .kind: String(localized: "A to Z")
         case .size: String(localized: "Smallest First")
         case .dateModified, .dateAdded: String(localized: "Oldest First")
+        case .collectionOrder: String(localized: "First Added First")
         }
     }
 
@@ -250,6 +270,7 @@ extension ResultSort.Field {
         case .name, .kind: String(localized: "Z to A")
         case .size: String(localized: "Largest First")
         case .dateModified, .dateAdded: String(localized: "Newest First")
+        case .collectionOrder: String(localized: "Last Added First")
         }
     }
 }

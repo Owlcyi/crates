@@ -20,6 +20,8 @@ public enum ResultSource: Hashable, Sendable {
     case tag(Int64)
     /// Files matching a search by tags (AND / OR / NOT, with descendants), kind, location and date.
     case search(LibrarySearch)
+    /// The files in a manual collection (S7).
+    case collection(Int64)
 }
 
 /// How a result set is ordered. Ties are broken by file id, so an order is always total and stable.
@@ -30,6 +32,9 @@ public struct ResultSort: Hashable, Sendable, Codable {
         case size
         case dateModified
         case dateAdded
+        /// The order files were added to a collection (`collection_items.position`); only a
+        /// collection's results have it, other sources order by date added instead.
+        case collectionOrder
     }
 
     public var field: Field
@@ -43,6 +48,7 @@ public struct ResultSort: Hashable, Sendable, Codable {
     public static let name = ResultSort(.name, ascending: true)
     public static let newestFirst = ResultSort(.dateModified, ascending: false)
     public static let recentlyAddedFirst = ResultSort(.dateAdded, ascending: false)
+    public static let collectionOrder = ResultSort(.collectionOrder, ascending: true)
 }
 
 /// A source, an order and an optional name filter: everything that decides a result set.

@@ -1,11 +1,9 @@
 import CratesCore
 import SwiftUI
 
-/// The library switcher, then the library's places: Library (whole-library results), Tags (the tag
-/// tree) and Locations (its folders as a tree). Every place opens the same results grid.
-///
-/// Sections follow the approved order Library · Tags · Collections · Locations; Collections (S7)
-/// joins as a section of its own when its milestone adds it. Nothing is shown for it before then.
+/// The library switcher, then the library's places: Library (whole-library results), Saved Searches
+/// (once there is one), Tags (the tag tree), Collections (groups of files the user made) and
+/// Locations (its folders as a tree). Every place opens the same results grid.
 struct SidebarView: View {
     @Bindable var browser: BrowserModel
     let store: LibraryStore
@@ -21,7 +19,9 @@ struct SidebarView: View {
                     LibraryPlaceRow(place: place, library: library)
                 }
             }
+            SidebarSavedSearchesSection(browser: browser)
             SidebarTagsSection(browser: browser)
+            SidebarCollectionsSection(browser: browser)
             Section("Locations") {
                 ForEach(library.roots) { root in
                     FolderTreeNode(browser: browser, location: FolderLocation(rootID: root.id), root: root, summary: nil)
@@ -34,9 +34,12 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        // Delete (⌘⌫) on a selected tag asks to delete it.
+        // Delete (⌫) on a selected tag, collection or saved search asks to delete it.
         .onDeleteCommand {
             if let tag = browser.place?.tagID { Task { await browser.confirmDeletion(of: tag) } }
+            if let collection = browser.place?.collectionID ?? browser.place?.savedSearchID {
+                browser.confirmCollectionDeletion(collection)
+            }
         }
         .sidebarBar(edge: .top) {
             LibrarySwitcher(library: library, store: store, actions: actions, switchLibrary: switchLibrary) {

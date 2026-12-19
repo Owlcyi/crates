@@ -260,6 +260,12 @@ final class ResultsModel {
         return ids.lazy.filter(selection.contains).compactMap(file(id:))
     }
 
+    /// Selected ids in result order (all of them, loaded or not).
+    var selectedIDsInOrder: [Int64] {
+        guard !selection.isEmpty else { return [] }
+        return ids.filter(selection.contains)
+    }
+
     /// Positions of the selected files.
     var selectedIndexes: IndexSet {
         guard !selection.isEmpty else { return [] }
@@ -290,9 +296,33 @@ struct ResultsActions {
     var sortChanged: @MainActor (ResultSort) -> Void = { _ in }
     /// Extra context-menu items for a selection (after Open, Quick Look and Show in Finder).
     var extraMenuItems: @MainActor ([FileItem]) -> [ResultsMenuItem] = { _ in [] }
+    /// Delete (⌫) on the selection. Returns whether the host did something; if not, the key beeps.
+    var delete: @MainActor (Set<Int64>) -> Bool = { _ in false }
 }
 
+/// A context-menu item the host adds: an action, a submenu (`children`), or a separator.
 struct ResultsMenuItem {
     let title: String
-    let action: @MainActor () -> Void
+    var enabled = true
+    var children: [ResultsMenuItem]?
+    var isSeparator = false
+    var action: @MainActor () -> Void = {}
+
+    init(title: String, enabled: Bool = true, action: @escaping @MainActor () -> Void) {
+        self.title = title
+        self.enabled = enabled
+        self.action = action
+    }
+
+    init(title: String, children: [ResultsMenuItem]) {
+        self.title = title
+        self.children = children
+    }
+
+    private init(separator: Void) {
+        title = ""
+        isSeparator = true
+    }
+
+    static let separator = ResultsMenuItem(separator: ())
 }

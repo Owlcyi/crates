@@ -22,6 +22,8 @@ extension ResultQueryCompiler {
     struct SearchPlan: Hashable, Sendable {
         var includedPerFile = false
         var excludedPerFile = false
+        /// Something the search names is missing and it must not widen: it matches no file.
+        var matchesNothing = false
 
         static let sets = SearchPlan()
         static let perFile = SearchPlan(includedPerFile: true, excludedPerFile: true)
@@ -37,10 +39,20 @@ extension ResultQueryCompiler {
             var search = search
             var plan = SearchPlan()
             let mentioned = search.includedTags + search.excludedTags
-            guard !mentioned.isEmpty else { return (search, plan) }
-            let existing = try Set(Int64.fetchAll(db, sql: "SELECT id FROM tags WHERE id IN (SELECT value FROM json_each(?))",
+            var existing = Set<Int64>()
+            if !mentioned.isEmpty {
+                existing = try Set(Int64.fetchAll(db, sql: "SELECT id FROM tags WHERE id IN (SELECT value FROM json_each(?))",
                                                   arguments: [jsonArray(mentioned)]))
-            search.includedTags = unique(search.includedTags.filter(existing.contains))
+            }
+            let live = unique(search.includedTags).filter(existing.contains)
+            var counted = search
+            counted.includedTags = unique(search.includedTags)
+            if counted.matchesNothing(liveIncluded: live.count) {
+                plan.matchesNothing = true
+                return (search, plan)
+            }
+            guard !mentioned.isEmpty else { return (search, plan) }
+            search.includedTags = live
             search.excludedTags = unique(search.excludedTags.filter(existing.contains))
 
             let files = try Int.fetchOne(db, sql: "SELECT COALESCE(MAX(id), 0) FROM files") ?? 0
@@ -66,6 +78,7 @@ extension ResultQueryCompiler {
     /// The conditions for a prepared search: its tag ids exist and are unique (see `prepare`).
     static func searchConditions(_ search: LibrarySearch, plan: SearchPlan) -> [(condition: String, arguments: StatementArguments)] {
         var conditions: [(String, StatementArguments)] = []
+        if plan.matchesNothing { return [("0", [])] }
 
         let included = search.includedTags
         if !included.isEmpty {
@@ -116,8 +129,9 @@ extension ResultQueryCompiler {
             case .created: "f.btime"
             case .added: "f.added_at"
             }
-            if let start = range.start { conditions.append(("\(column) >= ?", [start.unixMilliseconds])) }
-            if let end = range.end { conditions.append(("\(column) < ?", [end.unixMilliseconds])) }
+            let (start, end) = range.bounds()
+            if let start { conditions.append(("\(column) >= ?", [start.unixMilliseconds])) }
+            if let end { conditions.append(("\(column) < ?", [end.unixMilliseconds])) }
         }
         return conditions
     }
